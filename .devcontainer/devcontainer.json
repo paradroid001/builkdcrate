@@ -2,12 +2,16 @@
   "name": "buildcrate_dev",
   "image": "buildcrate",
   "forwardPorts": [8000],
+  "runArgs": [
+    "--cap-add=SYS_ADMIN",
+    "--security-opt=apparmor=unconfined"
+  ],
   "mounts": [
     "source=${localWorkspaceFolder}/buildctrl,target=/buildctrl,type=bind"
+    //"source=${localWorkspaceFolder}/example,target=/projects/example/src,type=bind",
+    //"source=${localWorkspaceFolder}/.devcontainer/projects/example/conf,target=/projects/example/conf,type=bind",
+    //"source=${localWorkspaceFolder}/.devcontainer/projects/example/bin,target=/projects/example/bin,type=bind"
   ],
-  "containerEnv": {
-    "BUILDCTRL_FASTAPI_MODE": "dev"
-  },
   // Keep the container's default CMD, which runs FastAPI in dev mode here.
   "overrideCommand": false,
   "customizations": {

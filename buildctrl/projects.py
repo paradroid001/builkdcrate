@@ -1,0 +1,899 @@
+from __future__ import annotations
+
+import os
+import json
+import re
+import shutil
+import subprocess
+import threading
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field, SecretStr
+
+
+DEFAULT_PROJECTS_ROOT = Path("/projects")
+BUILD_TIMEOUT_SECONDS = 120
+MOUNT_HELPER = "/usr/local/libexec/buildcrate-mount-helper"
+
+
+class ProjectStatus(BaseModel):
+    name: str
+    configuration_directory: str
+    source_directory: str
+    output_directory: str
+    build_system: str | None
+    buildable: bool
+    kits: list[str]
+    variants: list[str]
+    configuration_error: str | None = None
+
+
+class ProjectSnapshot(BaseModel):
+    generated_at: datetime
+    projects_root: str
+    projects: list[ProjectStatus]
+
+
+class CreateProjectRequest(BaseModel):
+    name: str = Field(pattern=r"^[A-Za-z0-9_.-]+$")
+    source_directory: str | None = None
+    sudo_password: SecretStr | None = Field(default=None, repr=False)
+
+
+class RemoveProjectRequest(BaseModel):
+    sudo_password: SecretStr | None = Field(default=None, repr=False)
+
+
+class DirectoryEntry(BaseModel):
+    name: str
+    path: str
+
+
+class DirectoryListing(BaseModel):
+    path: str
+    parent: str | None
+    entries: list[DirectoryEntry]
+
+
+class BuildRequest(BaseModel):
+    kit: str = Field(default="linux", pattern=r"^[A-Za-z0-9_.-]+$")
+    variant: Literal["Debug", "Release", "RelWithDebInfo", "MinSizeRel"] = "Debug"
+    target: str = Field(default="all", pattern=r"^[A-Za-z0-9_.:+/-]+$")
+
+
+class BuildJob(BaseModel):
+    id: str
+    project: str
+    kit: str
+    variant: str
+    target: str
+    status: Literal["queued", "running", "succeeded", "failed"]
+    output_directory: str
+    commands: list[list[str]]
+    return_code: int | None
+    created_at: datetime
+    finished_at: datetime | None
+
+
+class BuildLog(BaseModel):
+    id: str
+    status: Literal["queued", "running", "succeeded", "failed"]
+    log: str
+    offset: int
+    next_offset: int
+    finished: bool
+    return_code: int | None
+
+
+class OutputEntry(BaseModel):
+    name: str
+    path: str
+    directory: bool
+    size: int | None
+
+
+class OutputListing(BaseModel):
+    project: str
+    path: str
+    entries: list[OutputEntry]
+
+
+class ProjectBuildOptions(BaseModel):
+    kits: list[str]
+    variants: list[str]
+    targets: list[str]
+    selected_kit: str
+    selected_variant: str
+    error: str | None = None
+
+
+class KitDefinition(BaseModel):
+    name: str
+    cmake_system_name: str | None = None
+    c_compiler: str | None = None
+    cxx_compiler: str | None = None
+    command_prefix: list[str] = Field(default_factory=list)
+
+
+@dataclass
+class _BuildRecord:
+    job: BuildJob
+    project_directory: Path
+    output_directory: Path
+    build_system: str
+    log_path: Path
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+_build_records: dict[str, _BuildRecord] = {}
+_build_records_lock = threading.Lock()
+_project_management_lock = threading.Lock()
+
+
+def get_projects_root() -> Path:
+    return Path(
+        os.environ.get("BUILDCRATE_PROJECTS_ROOT", DEFAULT_PROJECTS_ROOT)
+    ).resolve()
+
+
+def get_directory_listing(path: str = "/") -> DirectoryListing:
+    directory = Path(path).expanduser().resolve()
+    if not directory.is_dir():
+        raise FileNotFoundError(f"Directory does not exist: {path}")
+
+    entries = []
+    for child in directory.iterdir():
+        if child.is_dir():
+            entries.append(
+                DirectoryEntry(
+                    name=child.name,
+                    path=str(child.resolve()),
+                )
+            )
+    return DirectoryListing(
+        path=str(directory),
+        parent=str(directory.parent) if directory.parent != directory else None,
+        entries=sorted(entries, key=lambda entry: entry.name.casefold()),
+    )
+
+
+def _project_directories(root: Path) -> list[Path]:
+    if not root.is_dir():
+        return []
+    return sorted(
+        (
+            project
+            for project in root.iterdir()
+            if project.is_dir() and not project.name.startswith(".")
+        ),
+        key=lambda project: project.name,
+    )
+
+
+def create_project(
+    name: str,
+    source_directory: str | None = None,
+    sudo_password: str | None = None,
+) -> ProjectStatus:
+    if not name or name in {".", ".."} or Path(name).name != name:
+        raise ValueError("Invalid project name")
+
+    projects_root = get_projects_root()
+    projects_root.mkdir(parents=True, exist_ok=True)
+    project_root = projects_root / name
+    if project_root.exists():
+        raise FileExistsError(f"Project '{name}' already exists")
+
+    source = None
+    if source_directory:
+        source = Path(source_directory).expanduser().resolve()
+        if not source.is_dir():
+            raise FileNotFoundError(
+                f"Source directory does not exist: {source_directory}"
+            )
+
+    with _project_management_lock:
+        if project_root.exists():
+            raise FileExistsError(f"Project '{name}' already exists")
+        project_root.mkdir()
+        conf = project_root / "conf"
+        src = project_root / "src"
+        output = project_root / "bin"
+        mounted = False
+        try:
+            conf.mkdir()
+            src.mkdir()
+            output.mkdir()
+            if source is not None:
+                _mount_source(source, src, sudo_password)
+                mounted = True
+            build_system = _build_system(src)
+            kits = _available_kits(src, build_system)
+        except Exception:
+            if mounted:
+                try:
+                    _unmount_source(src, sudo_password)
+                except OSError as unmount_error:
+                    raise OSError(
+                        f"Project creation failed and source could not be unmounted: "
+                        f"{unmount_error}"
+                    ) from unmount_error
+            shutil.rmtree(project_root)
+            raise
+
+        return ProjectStatus(
+            name=name,
+            configuration_directory=str(conf),
+            source_directory=str(src),
+            output_directory=str(output),
+            build_system=build_system,
+            buildable=bool(kits),
+            kits=[kit.name for kit in kits],
+            variants=_available_variants(build_system),
+        )
+
+
+def remove_project(name: str, sudo_password: str | None = None) -> None:
+    if not name or name in {".", ".."} or Path(name).name != name:
+        raise ValueError("Invalid project name")
+
+    projects_root = get_projects_root()
+    project_root = (projects_root / name).resolve()
+    if not project_root.is_dir() or project_root.parent != projects_root:
+        raise FileNotFoundError(f"Project '{name}' does not exist")
+
+    with _project_management_lock:
+        _unmount_source(project_root / "src", sudo_password)
+        shutil.rmtree(project_root)
+
+
+def _run_sudo_helper(
+    action: str,
+    project: str,
+    *arguments: str,
+    sudo_password: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    command = ["sudo"]
+    password_input = None
+    if sudo_password is None:
+        command.append("-n")
+    else:
+        command.extend(("-S", "-p", ""))
+        password_input = f"{sudo_password}\n"
+    command.extend((MOUNT_HELPER, action, project, *arguments))
+    return subprocess.run(
+        tuple(command),
+        check=False,
+        capture_output=True,
+        text=True,
+        input=password_input,
+    )
+
+
+def _mount_source(
+    source: Path,
+    target: Path,
+    sudo_password: str | None = None,
+) -> None:
+    project = target.parent.name
+    result = _run_sudo_helper(
+        "mount",
+        project,
+        str(source),
+        sudo_password=sudo_password,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise OSError(
+            f"Could not mount source directory: {detail}"
+            if detail
+            else "Could not mount source directory"
+        )
+
+
+def _unmount_source(source: Path, sudo_password: str | None = None) -> None:
+    if not os.path.ismount(source):
+        return
+    project = source.parent.name
+    result = _run_sudo_helper(
+        "umount",
+        project,
+        sudo_password=sudo_password,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise OSError(
+            f"Could not unmount project source: {detail}"
+            if detail
+            else "Could not unmount project source"
+        )
+
+
+def _build_system(project: Path) -> str | None:
+    if (project / "CMakePresets.json").is_file() or (project / "CMakeLists.txt").is_file():
+        return "cmake"
+    if (project / "Makefile").is_file() or (project / "makefile").is_file():
+        return "make"
+    if (project / "meson.build").is_file():
+        return "meson"
+    return None
+
+
+def _emcmake_path() -> str | None:
+    return shutil.which("emcmake") or next(
+        (
+            path
+            for path in (
+                "/home/buildcrate/emsdk/upstream/emscripten/emcmake",
+                "/home/buildcrate/emsdk-6.0.5/upstream/emscripten/emcmake",
+            )
+            if Path(path).is_file()
+        ),
+        None,
+    )
+
+
+def _compiler_version(executable: str | None) -> str | None:
+    if not executable:
+        return None
+    try:
+        result = subprocess.run(
+            (executable, "--version"),
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    output = result.stdout or result.stderr
+    match = re.search(r"\b\d+(?:\.\d+)+\b", output)
+    if match:
+        return match.group()
+    match = re.search(r"\b\d+-(?:win32|win64)\b", output, re.IGNORECASE)
+    return match.group().lower() if match else None
+
+
+def _versioned_kit_name(name: str, compiler: str | None) -> str:
+    version = _compiler_version(compiler)
+    if not version:
+        return name
+    compiler_name = Path(compiler).name.removesuffix(".exe")
+    return f"{name}-{compiler_name}-{version}"
+
+
+def _emcc_path(emcmake: str | None) -> str | None:
+    executable = shutil.which("emcc")
+    if executable:
+        return executable
+    if emcmake:
+        sibling = Path(emcmake).with_name("emcc")
+        if sibling.is_file():
+            return str(sibling)
+    return None
+
+
+def _default_kits() -> list[KitDefinition]:
+    emcmake = _emcmake_path()
+    gcc = shutil.which("gcc")
+    mingw_gcc = shutil.which("x86_64-w64-mingw32-gcc")
+    return [
+        KitDefinition(
+            name=_versioned_kit_name("linux", gcc),
+            c_compiler=gcc,
+            cxx_compiler=shutil.which("g++"),
+        ),
+        KitDefinition(
+            name=_versioned_kit_name("windows", mingw_gcc),
+            cmake_system_name="Windows",
+            c_compiler=mingw_gcc,
+            cxx_compiler=shutil.which("x86_64-w64-mingw32-g++"),
+        ),
+        KitDefinition(
+            name=_versioned_kit_name("emscripten", _emcc_path(emcmake)),
+            cmake_system_name="Emscripten",
+            command_prefix=[emcmake] if emcmake else [],
+        ),
+    ]
+
+
+def _write_json(path: Path, value: dict) -> None:
+    temporary = path.with_suffix(f"{path.suffix}.tmp")
+    temporary.write_text(
+        json.dumps(value, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(path)
+
+
+def _project_kits(project: Path, create: bool = True) -> list[KitDefinition]:
+    conf = project.parent / "conf"
+    conf.mkdir(parents=True, exist_ok=True)
+    kit_path = conf / "kits.json"
+    if not kit_path.exists():
+        if not create:
+            return []
+        _write_json(
+            kit_path,
+            {
+                "kits": [
+                    kit.model_dump(exclude_none=True)
+                    for kit in _default_kits()
+                ]
+            },
+        )
+    with kit_path.open(encoding="utf-8") as kit_file:
+        catalog = json.load(kit_file)
+    return [KitDefinition.model_validate(item) for item in catalog["kits"]]
+
+
+def _kit_available(kit: KitDefinition, build_system: str | None) -> bool:
+    if not build_system:
+        return False
+    if build_system != "cmake":
+        return (
+            kit.name == "linux" or kit.name.startswith("linux-")
+        ) and bool(shutil.which(build_system))
+    required = [shutil.which("cmake")]
+    if kit.c_compiler:
+        required.append(shutil.which(kit.c_compiler))
+    if kit.cxx_compiler:
+        required.append(shutil.which(kit.cxx_compiler))
+    if kit.command_prefix:
+        required.extend(
+            shutil.which(part) or (part if Path(part).is_file() else None)
+            for part in kit.command_prefix
+        )
+    return all(required)
+
+
+def _available_kits(
+    project: Path,
+    build_system: str | None,
+) -> list[KitDefinition]:
+    return [
+        kit
+        for kit in _project_kits(project)
+        if _kit_available(kit, build_system)
+    ]
+
+
+def _available_variants(build_system: str | None) -> list[str]:
+    if build_system in {"cmake", "meson"}:
+        return ["Debug", "Release", "RelWithDebInfo", "MinSizeRel"]
+    if build_system == "make":
+        return ["Debug", "Release"]
+    return []
+
+
+def get_project_snapshot() -> ProjectSnapshot:
+    projects_root = get_projects_root()
+    projects = []
+    for project_root in _project_directories(projects_root):
+        source = project_root / "src"
+        if not source.is_dir():
+            continue
+        configuration = project_root / "conf"
+        output = project_root / "bin"
+        build_system = _build_system(source)
+        try:
+            configuration.mkdir(parents=True, exist_ok=True)
+            output.mkdir(parents=True, exist_ok=True)
+            kits = _available_kits(source, build_system)
+            configuration_error = None
+        except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            kits = []
+            configuration_error = f"Could not load project configuration: {exc}"
+        projects.append(
+            ProjectStatus(
+                name=project_root.name,
+                configuration_directory=str(configuration),
+                source_directory=str(source),
+                output_directory=str(output),
+                build_system=build_system,
+                buildable=bool(kits),
+                kits=[kit.name for kit in kits],
+                variants=_available_variants(build_system),
+                configuration_error=configuration_error,
+            )
+        )
+
+    return ProjectSnapshot(
+        generated_at=datetime.now(timezone.utc),
+        projects_root=str(projects_root),
+        projects=projects,
+    )
+
+
+def _resolve_project(name: str) -> Path | None:
+    if not name or name in {".", ".."} or Path(name).name != name:
+        return None
+    projects_root = get_projects_root()
+    project_root = (projects_root / name).resolve()
+    if project_root.parent != projects_root:
+        return None
+    source = project_root / "src"
+    return source if source.is_dir() else None
+
+
+def _commands_for(
+    build_system: str,
+    project: Path,
+    output: Path,
+    kit: KitDefinition,
+    variant: str,
+    target: str = "all",
+) -> list[list[str]]:
+    if build_system == "cmake":
+        base_command = [
+            "cmake",
+            "-S",
+            str(project),
+            "-B",
+            str(output),
+            f"-DCMAKE_BUILD_TYPE={variant}",
+            f"-DCMAKE_INSTALL_PREFIX={output}",
+        ]
+        if kit.cmake_system_name:
+            base_command.append(f"-DCMAKE_SYSTEM_NAME={kit.cmake_system_name}")
+        if kit.c_compiler:
+            base_command.extend([
+                f"-DCMAKE_C_COMPILER={kit.c_compiler}",
+            ])
+        if kit.cxx_compiler:
+            base_command.append(f"-DCMAKE_CXX_COMPILER={kit.cxx_compiler}")
+        if kit.command_prefix:
+            base_command[:0] = kit.command_prefix
+        return [base_command]
+    if build_system == "make":
+        if kit.name != "linux" and not kit.name.startswith("linux-"):
+            return []
+        command = [
+            "make",
+            "-C",
+            str(project),
+            f"BUILD_DIR={output}",
+            f"PROFILE={variant}",
+        ]
+        if target != "all":
+            command.append(target)
+        return [command]
+    if build_system == "meson":
+        if kit.name != "linux" and not kit.name.startswith("linux-"):
+            return []
+        return [["meson", "setup", str(output), str(project), f"--buildtype={variant.lower()}"]]
+    return []
+
+
+def _follow_up_command(
+    build_system: str,
+    output: Path,
+    target: str,
+) -> list[str] | None:
+    if build_system == "cmake":
+        command = ["cmake", "--build", str(output), "--parallel"]
+        if target != "all":
+            command.extend(["--target", target])
+        return command
+    if build_system == "meson":
+        command = ["meson", "compile", "-C", str(output)]
+        if target != "all":
+            command.append(target)
+        return command
+    return None
+
+
+def _append_log(record: _BuildRecord, text: str) -> None:
+    if not text:
+        return
+    with record.lock:
+        with record.log_path.open("a", encoding="utf-8") as log_file:
+            log_file.write(text)
+            log_file.flush()
+        _write_json(
+            record.log_path.with_suffix(".json"),
+            {
+                "job": record.job.model_dump(mode="json")
+            },
+        )
+
+
+def _run_job(record: _BuildRecord) -> None:
+    with record.lock:
+        record.job.status = "running"
+        commands = record.job.commands.copy()
+
+    return_code = 0
+    for command_index, command in enumerate(commands):
+        with record.lock:
+            record.job.commands = commands[: command_index + 1]
+        _append_log(record, f"$ {' '.join(command)}\n")
+        try:
+            timed_out = threading.Event()
+            with subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            ) as process:
+                assert process.stdout is not None
+
+                def stop_timed_out_process() -> None:
+                    timed_out.set()
+                    process.kill()
+
+                timeout = threading.Timer(
+                    BUILD_TIMEOUT_SECONDS,
+                    stop_timed_out_process,
+                )
+                timeout.start()
+                try:
+                    for line in process.stdout:
+                        _append_log(record, line)
+                    return_code = process.wait()
+                finally:
+                    timeout.cancel()
+                if timed_out.is_set():
+                    _append_log(record, "Build timed out.\n")
+                    return_code = 124
+        except OSError as exc:
+            _append_log(record, f"Could not start command: {exc}\n")
+            return_code = 1
+
+        if return_code != 0:
+            break
+
+        if command_index == 0:
+            follow_up = _follow_up_command(
+                record.build_system,
+                record.output_directory,
+                record.job.target,
+            )
+            if follow_up is not None:
+                commands.append(follow_up)
+
+    with record.lock:
+        record.job.return_code = return_code
+        record.job.status = "succeeded" if return_code == 0 else "failed"
+        record.job.finished_at = datetime.now(timezone.utc)
+        _write_json(
+            record.log_path.with_suffix(".json"),
+            {"job": record.job.model_dump(mode="json")},
+        )
+
+
+def start_project_build(
+    name: str,
+    kit: str,
+    variant: str,
+    target: str = "all",
+) -> BuildJob | None:
+    project = _resolve_project(name)
+    if project is None:
+        return None
+
+    project_root = project.parent
+    conf = project_root / "conf"
+    (conf / "logs").mkdir(parents=True, exist_ok=True)
+    output = project_root / "bin" / kit / variant
+    output.mkdir(parents=True, exist_ok=True)
+    build_system = _build_system(project)
+    kit_definition = next(
+        (
+            candidate
+            for candidate in _available_kits(project, build_system)
+            if candidate.name == kit
+        ),
+        None,
+    )
+    commands = _commands_for(
+        build_system or "",
+        project,
+        output,
+        kit_definition,
+        variant,
+        target,
+    ) if kit_definition else []
+    now = datetime.now(timezone.utc)
+    job = BuildJob(
+        id=str(uuid.uuid4()),
+        project=name,
+        kit=kit,
+        variant=variant,
+        target=target,
+        status="queued" if commands else "failed",
+        output_directory=str(output),
+        commands=commands,
+        return_code=None if commands else 2,
+        created_at=now,
+        finished_at=None if commands else now,
+    )
+    record = _BuildRecord(
+        job=job,
+        project_directory=project,
+        output_directory=output,
+        build_system=build_system or "",
+        log_path=conf / "logs" / f"{job.id}.log",
+    )
+    _append_log(record, f"Queued {kit}/{variant} build for {name} target {target}.\n")
+    with _build_records_lock:
+        _build_records[job.id] = record
+    if commands:
+        threading.Thread(
+            target=_run_job,
+            args=(record,),
+            name=f"build-{job.id}",
+            daemon=True,
+        ).start()
+    else:
+        _append_log(record, "No supported build system found.\n")
+    return job.model_copy(deep=True)
+
+
+def get_project_build_options(
+    name: str,
+    kit: str | None = None,
+    variant: str | None = None,
+) -> ProjectBuildOptions | None:
+    project = _resolve_project(name)
+    if project is None:
+        return None
+    build_system = _build_system(project)
+    try:
+        kit_definitions = _available_kits(project, build_system)
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        return ProjectBuildOptions(
+            kits=[],
+            variants=[],
+            targets=["all"],
+            selected_kit="",
+            selected_variant="",
+            error=f"Could not load project configuration: {exc}",
+        )
+    kits = [candidate.name for candidate in kit_definitions]
+    variants = _available_variants(build_system)
+    selected_kit = kit if kit in kits else (kits[0] if kits else "")
+    selected_variant = (
+        variant if variant in variants else (variants[0] if variants else "")
+    )
+    selected_definition = next(
+        (
+            candidate
+            for candidate in kit_definitions
+            if candidate.name == selected_kit
+        ),
+        None,
+    )
+    targets: list[str] = ["all"]
+    error = None
+    if build_system == "cmake" and selected_kit and selected_variant:
+        project_root = project.parent
+        output = project_root / "bin" / selected_kit / selected_variant
+        output.mkdir(parents=True, exist_ok=True)
+        commands = _commands_for(
+            build_system,
+            project,
+            output,
+            selected_definition,
+            selected_variant,
+        ) if selected_definition else []
+        if commands:
+            try:
+                configure = subprocess.run(
+                    commands[0],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=BUILD_TIMEOUT_SECONDS,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                configure = None
+                error = str(exc)
+            if configure is not None and configure.returncode == 0:
+                try:
+                    targets_result = subprocess.run(
+                        ["cmake", "--build", str(output), "--target", "help"],
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=BUILD_TIMEOUT_SECONDS,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    targets_result = None
+                    error = str(exc)
+                if targets_result is not None:
+                    parsed_targets = [
+                        line.removeprefix("... ").split(maxsplit=1)[0]
+                        for line in targets_result.stdout.splitlines()
+                        if line.startswith("... ")
+                    ]
+                    targets.extend(
+                        target
+                        for target in parsed_targets
+                        if target not in targets
+                        and target
+                        not in {"clean", "depend", "edit_cache", "rebuild_cache"}
+                        and not target.endswith(".o")
+                    )
+                    if targets_result.returncode != 0:
+                        error = targets_result.stderr or "Could not list CMake targets"
+            elif configure is not None:
+                error = configure.stderr or configure.stdout or "CMake configure failed"
+    return ProjectBuildOptions(
+        kits=kits,
+        variants=variants,
+        targets=targets,
+        selected_kit=selected_kit,
+        selected_variant=selected_variant,
+        error=error,
+    )
+
+
+def get_output_listing(project_name: str, relative_path: str = "") -> OutputListing | None:
+    project = _resolve_project(project_name)
+    if project is None:
+        return None
+    project_output = (project.parent / "bin").resolve()
+    requested = (project_output / relative_path).resolve()
+    if requested != project_output and project_output not in requested.parents:
+        return None
+    if not requested.is_dir():
+        return None
+
+    entries = []
+    for item in sorted(requested.iterdir(), key=lambda path: (not path.is_dir(), path.name)):
+        entries.append(
+            OutputEntry(
+                name=item.name,
+                path=str(item.relative_to(project_output)),
+                directory=item.is_dir(),
+                size=None if item.is_dir() else item.stat().st_size,
+            )
+        )
+    return OutputListing(
+        project=project_name,
+        path=str(requested.relative_to(project_output)),
+        entries=entries,
+    )
+
+
+def get_build_log(build_id: str, offset: int = 0) -> BuildLog | None:
+    try:
+        uuid.UUID(build_id)
+    except ValueError:
+        return None
+    with _build_records_lock:
+        record = _build_records.get(build_id)
+    if record is not None:
+        with record.lock:
+            job = record.job.model_copy(deep=True)
+            log_path = record.log_path
+    else:
+        root = get_projects_root()
+        matches = list(root.glob(f"*/conf/logs/{build_id}.json"))
+        if len(matches) != 1:
+            return None
+        metadata = json.loads(matches[0].read_text(encoding="utf-8"))
+        job = BuildJob.model_validate(metadata["job"])
+        log_path = matches[0].with_suffix(".log")
+
+    if not log_path.exists():
+        return None
+    data = log_path.read_bytes()
+    safe_offset = min(max(offset, 0), len(data))
+    return BuildLog(
+        id=job.id,
+        status=job.status,
+        log=data[safe_offset:].decode("utf-8", errors="replace"),
+        offset=safe_offset,
+        next_offset=len(data),
+        finished=job.finished_at is not None,
+        return_code=job.return_code,
+    )
+
+

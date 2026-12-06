@@ -5,6 +5,7 @@ FROM ubuntu:jammy-20260509
 ENV DEBIAN_FRONTEND=noninteractive
 
 ENV BUILD_USER=buildcrate
+ENV BUILD_USER_PWD=buildcrate
 
 # Tool Versions
 # ZIG: See https://ziglang.org/download/
@@ -55,6 +56,7 @@ RUN apt-get update && \
     valgrind \
 # LIBRARIES
     #catch2 \
+    libncurses-dev \
     libx11-dev \
     mesa-common-dev \
     libglu1-mesa-dev \
@@ -84,10 +86,24 @@ RUN apt-get update && \
 
 
 RUN groupadd -g 1000 ${BUILD_USER}
-RUN useradd -u 1000 -g ${BUILD_USER} -ms /bin/bash ${BUILD_USER}
+RUN useradd -u 1000 -g ${BUILD_USER} -ms /bin/bash ${BUILD_USER} && \
+    echo "${BUILD_USER} ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers && \
+    echo "${BUILD_USER}:${BUILD_USER_PWD}" | chpasswd && \
+    usermod -aG sudo ${BUILD_USER}
+
+RUN mkdir -p /projects && chown -R ${BUILD_USER}:${BUILD_USER} /projects
+ENV BUILDCTRL_FASTAPI_MODE=dev \
+    BUILDCRATE_PROJECTS_ROOT=/projects
 
 
 # Copy and install dependencies first to leverage Docker layer caching
+COPY --chown=root:root ./docker/buildcrate-mount-helper /usr/local/libexec/buildcrate-mount-helper
+RUN chmod 0755 /usr/local/libexec/buildcrate-mount-helper \
+    && printf '%s\n' \
+       'Defaults!/usr/local/libexec/buildcrate-mount-helper !requiretty' \
+       'buildcrate ALL=(root) NOPASSWD: /usr/local/libexec/buildcrate-mount-helper' \
+       > /etc/sudoers.d/buildcrate-mount \
+    && chmod 0440 /etc/sudoers.d/buildcrate-mount
 COPY --chown=${BUILD_USER}:${BUILD_USER} ./buildctrl/ /buildctrl/
 RUN pip install --no-cache-dir --upgrade -r /buildctrl/requirements.txt
 

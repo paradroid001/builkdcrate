@@ -2,7 +2,10 @@
   "search_roots": [
     "/home/*/bin",
     "/home/*/doxygen/bin",
+    "/home/*/*/doxygen/bin",
+    "/home/*/doxygen-*/bin",
     "/home/*/emsdk/upstream/emscripten",
+    "/home/*/emsdk-*/upstream/emscripten",
     "/home/*/zig"
   ],
   "tools": [

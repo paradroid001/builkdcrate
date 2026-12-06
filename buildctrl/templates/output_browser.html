@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ project }} outputs</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { margin: 0; background: #15171a; color: #e8eaed; }
+    main { max-width: 900px; margin: 0 auto; padding: 2rem; }
+    a { color: #90caf9; }
+    li { padding: .45rem 0; font-family: ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+  <main>
+    <p><a href="/dashboard/">&larr; Dashboard</a></p>
+    <h1>{{ project }} outputs</h1>
+    <p><code>/projects/{{ project }}/bin/{{ path }}</code></p>
+    <ul>
+      {% if path %}
+      <li><a href="?path={{ path.rsplit('/', 1)[0] if '/' in path else '' }}">..</a></li>
+      {% endif %}
+      {% for entry in entries %}
+      <li>
+        {% if entry.directory %}
+        <a href="?path={{ entry.path }}">{{ entry.name }}/</a>
+        {% else %}
+        {{ entry.name }} ({{ entry.size }} bytes)
+        {% endif %}
+      </li>
+      {% else %}
+      <li>No outputs have been produced yet.</li>
+      {% endfor %}
+    </ul>
+  </main>
+</body>
+</html>
