@@ -1,0 +1,20 @@
+{
+  "name": "buildcrate_dev",
+  "image": "buildcrate",
+  "forwardPorts": [8000],
+  "postStartCommand": "fastapi run /buildctrl/main.py --port 8000",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-vscode.cpptools",
+        "ms-vscode.cpptools-themes",
+        "ms-vscode.cpptools-extension-pack",
+        "Catppuccin.catppuccin-vsc",
+        "twxs.cmake",
+        "ms-vscode.cmake-tools",
+        "esbenp.prettier-vscode",
+        "ms-vscode.makefile-tools"
+      ]
+    }
+  }
+}
