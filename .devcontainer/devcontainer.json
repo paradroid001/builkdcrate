@@ -2,7 +2,10 @@
   "name": "buildcrate_dev",
   "image": "buildcrate",
   "forwardPorts": [8000],
-  "postStartCommand": "fastapi run /buildctrl/main.py --port 8000",
+  // Allow the container to run its default CMD
+  // Otherwise we would need the postStartCommand of:
+  //"postStartCommand": "fastapi run /buildctrl/main.py --port 8000",
+  "overrideCommand": false,
   "customizations": {
     "vscode": {
       "extensions": [
