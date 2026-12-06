@@ -111,6 +111,7 @@ RUN ./emsdk install latest \
  && ./emsdk activate latest \
  && . ./emsdk_env.sh
 
+WORKDIR /home/${BUILD_USER}
 ### Doxygen
 RUN wget https://www.doxygen.nl/files/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz \
  && tar xf doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz \

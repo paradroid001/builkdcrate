@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Buildcrate tool dashboard</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { margin: 0; background: #15171a; color: #e8eaed; }
+    main { max-width: 1100px; margin: 0 auto; padding: 2rem; }
+    header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
+    h1 { margin-bottom: .25rem; }
+    button { cursor: pointer; padding: .55rem .8rem; }
+    .system, li, section { border: 1px solid #45494f; border-radius: .5rem; }
+    .system { margin: 1.5rem 0; padding: 1rem; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; }
+    section { padding: 1rem; }
+    h2 { margin-top: 0; }
+    .tools { list-style: none; margin: 0; padding: 0; display: grid; gap: .6rem; }
+    li { padding: .75rem; border-left: .25rem solid #ef5350; }
+    li.available { border-left-color: #66bb6a; }
+    li > div { display: flex; justify-content: space-between; gap: 1rem; }
+    li p { margin: .4rem 0; overflow-wrap: anywhere; }
+    .command, code { font-family: ui-monospace, monospace; color: #b8c2cc; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>Buildcrate tools</h1>
+        <p>Generated <time>{{ snapshot.generated_at.isoformat() }}</time></p>
+      </div>
+      <button type="button" id="refresh">Refresh</button>
+    </header>
+    <div class="system">
+      <strong>{{ snapshot.hostname }}</strong>
+      <span> / {{ snapshot.platform }} / {{ snapshot.architecture }}</span>
+    </div>
+    <div class="grid">
+      {% for category, tools in snapshot.tools %}
+      <section>
+        <h2>{{ category | replace("_", " ") | title }}</h2>
+        <ul class="tools">
+          {% for tool in tools %}
+          <li class="{{ 'available' if tool.available else 'unavailable' }}">
+            <div>
+              <strong>{{ tool.name }}</strong>
+              <span class="command">{{ tool.command }}</span>
+            </div>
+            <p>{{ tool.version or tool.error or "Not available" }}</p>
+            {% if tool.path %}<code>{{ tool.path }}</code>{% endif %}
+          </li>
+          {% endfor %}
+        </ul>
+      </section>
+      {% endfor %}
+    </div>
+  </main>
+  <script>
+    document.querySelector("#refresh").addEventListener("click", () => window.location.reload());
+  </script>
+</body>
+</html>

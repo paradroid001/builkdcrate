@@ -1,0 +1,30 @@
+{
+  "search_roots": [
+    "/home/*/bin",
+    "/home/*/doxygen/bin",
+    "/home/*/emsdk/upstream/emscripten",
+    "/home/*/zig"
+  ],
+  "tools": [
+    {"name": "C compiler", "category": "compilation", "command": "cc"},
+    {"name": "GCC", "category": "compilation", "command": "gcc"},
+    {"name": "G++", "category": "compilation", "command": "g++"},
+    {"name": "Clang", "category": "compilation", "command": "clang"},
+    {"name": "Clang++", "category": "compilation", "command": "clang++"},
+    {"name": "MinGW-w64 GCC", "category": "compilation", "command": "x86_64-w64-mingw32-gcc"},
+    {"name": "MinGW-w64 G++", "category": "compilation", "command": "x86_64-w64-mingw32-g++"},
+    {"name": "Zig", "category": "compilation", "command": "zig", "version_args": ["version"]},
+    {"name": "Emscripten", "category": "compilation", "command": "emcc"},
+    {"name": "Rust compiler", "category": "compilation", "command": "rustc", "version_args": ["-V"]},
+    {"name": "CMake", "category": "building", "command": "cmake"},
+    {"name": "Make", "category": "building", "command": "make"},
+    {"name": "Ninja", "category": "building", "command": "ninja"},
+    {"name": "Meson", "category": "building", "command": "meson"},
+    {"name": "Cargo", "category": "building", "command": "cargo", "version_args": ["-V"]},
+    {"name": "Doxygen", "category": "documentation", "command": "doxygen"},
+    {"name": "Graphviz dot", "category": "documentation", "command": "dot", "version_args": ["-V"]},
+    {"name": "Valgrind", "category": "runtime_testing", "command": "valgrind"},
+    {"name": "GDB", "category": "runtime_testing", "command": "gdb"},
+    {"name": "LLDB", "category": "runtime_testing", "command": "lldb"}
+  ]
+}
