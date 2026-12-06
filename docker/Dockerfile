@@ -120,5 +120,5 @@ RUN wget https://www.doxygen.nl/files/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.g
 ENV PATH="/home/${BUILD_USER}/doxygen/bin:$PATH"
 
 EXPOSE 8000
-# Run the FastAPI application using the built-in CLI
-CMD ["fastapi", "run", "/buildctrl/main.py", "--port", "8000"]
+# The devcontainer selects dev mode to enable hot reload.
+CMD ["sh", "-c", "if [ \"${BUILDCTRL_FASTAPI_MODE:-run}\" = dev ]; then exec fastapi dev /buildctrl/main.py --reload-dir /buildctrl --port 8000; else exec fastapi run /buildctrl/main.py --port 8000; fi"]

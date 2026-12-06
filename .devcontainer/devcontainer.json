@@ -2,9 +2,13 @@
   "name": "buildcrate_dev",
   "image": "buildcrate",
   "forwardPorts": [8000],
-  // Allow the container to run its default CMD
-  // Otherwise we would need the postStartCommand of:
-  //"postStartCommand": "fastapi run /buildctrl/main.py --port 8000",
+  "mounts": [
+    "source=${localWorkspaceFolder}/buildctrl,target=/buildctrl,type=bind"
+  ],
+  "containerEnv": {
+    "BUILDCTRL_FASTAPI_MODE": "dev"
+  },
+  // Keep the container's default CMD, which runs FastAPI in dev mode here.
   "overrideCommand": false,
   "customizations": {
     "vscode": {
@@ -16,7 +20,8 @@
         "twxs.cmake",
         "ms-vscode.cmake-tools",
         "esbenp.prettier-vscode",
-        "ms-vscode.makefile-tools"
+        "ms-vscode.makefile-tools",
+        "ms-python.python"
       ]
     }
   }
