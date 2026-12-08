@@ -1,0 +1,542 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ project.name }} - Buildcrate</title>
+  <link rel="stylesheet" href="/static/themes.css?v=2">
+  <style>
+    body { margin: 0; }
+    main { max-width: 900px; margin: 0 auto; padding: 2rem; }
+    a { color: var(--accent); }
+    button { cursor: pointer; padding: .55rem .8rem; }
+    code { font-family: ui-monospace, monospace; color: var(--muted); overflow-wrap: anywhere; }
+    .panel { border: 1px solid var(--border); border-radius: .5rem; padding: 1rem; margin: 1rem 0; background: var(--surface); }
+    .build-controls { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; margin-top: .75rem; }
+    .build-controls label { display: grid; gap: .25rem; }
+    .browse {
+      display: inline-block;
+      padding: .5rem .75rem;
+      border: 1px solid var(--border);
+      border-radius: .25rem;
+      text-decoration: none;
+    }
+    .build-console {
+      display: block;
+      min-height: 10rem;
+      max-height: 28rem;
+      overflow: auto;
+      margin-top: .75rem;
+      padding: .75rem;
+      border: 1px solid var(--border);
+      border-radius: .4rem;
+      background: var(--console-bg);
+      color: var(--console-text);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .build-console:empty::before { content: "Build log will appear here."; color: var(--muted); }
+    select { padding: .55rem; }
+    .error { color: var(--danger); }
+    .test-option { display: flex !important; flex-direction: row !important; align-items: center; gap: .45rem; }
+    .test-results {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      align-items: center;
+      gap: 1.25rem;
+      margin-top: 1rem;
+      padding: 1rem;
+      border: 1px solid var(--border);
+      border-radius: .5rem;
+      background: var(--surface-raised);
+    }
+    .test-chart {
+      width: 7rem;
+      aspect-ratio: 1;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      background: var(--border);
+    }
+    .test-chart::after {
+      content: attr(data-label);
+      width: 72%;
+      aspect-ratio: 1;
+      display: grid;
+      place-items: center;
+      border-radius: 50%;
+      background: var(--surface-raised);
+      color: var(--text);
+      font-weight: 700;
+    }
+    .test-counts { margin: 0; display: grid; gap: .4rem; }
+    .test-pass { color: var(--success); }
+    .test-fail { color: var(--danger); }
+    .test-skip { color: var(--muted); }
+    .history-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
+      gap: 1rem;
+    }
+    .chart-card { min-width: 0; padding: 1rem; border: 1px solid var(--border); border-radius: .5rem; }
+    .history-chart { display: block; width: 100%; min-height: 10rem; overflow: visible; }
+    .chart-grid { stroke: var(--border); stroke-width: 1; }
+    .chart-line { fill: none; stroke-width: 3; }
+    .chart-point { stroke: var(--surface); stroke-width: 2; }
+    .chart-label { fill: var(--muted); font-size: 11px; }
+    .chart-legend { display: flex; flex-wrap: wrap; gap: .5rem 1rem; margin-top: .5rem; }
+    .chart-legend-item { display: inline-flex; align-items: center; gap: .4rem; font-size: .85rem; color: var(--muted); }
+    .chart-legend-swatch { width: .75rem; height: .75rem; border-radius: 50%; }
+    .history-summary { color: var(--muted); }
+    .history-table-wrap { overflow-x: auto; margin-top: 1rem; }
+    .history-table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+    .history-table th, .history-table td { padding: .55rem; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
+    .history-status { font-weight: 700; }
+    .history-success { color: var(--success); }
+    .history-failed { color: var(--danger); }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+  </style>
+</head>
+<body>
+  <main data-project="{{ project.name }}">
+    <p><a href="/dashboard/">&larr; Dashboard</a></p>
+    <header>
+      <div>
+        <h1>{{ project.name }}</h1>
+        <p>{{ project.build_system or "Unknown" }} project</p>
+      </div>
+      <label class="theme-control">Theme
+        <select data-theme-select aria-label="Color theme">
+          <option value="github-dark">GitHub Dark</option>
+          <option value="nord">Nord</option>
+          <option value="terminal">Terminal Green</option>
+          <option value="light">Minimal Light</option>
+          <option value="solarized-dark">Solarized Dark</option>
+          <option value="solarized-light">Solarized Light</option>
+          <option value="dracula">Dracula</option>
+          <option value="synthwave">Synthwave</option>
+          <option value="amber">Industrial Amber</option>
+          <option value="midnight">Midnight Blue</option>
+          <option value="forest">Forest</option>
+          <option value="rose">Rose Light</option>
+          <option value="paper">Paper</option>
+        </select>
+      </label>
+    </header>
+    <section class="panel">
+      <p>Configuration: <code>{{ project.configuration_directory }}</code></p>
+      <p>Source: <code>{{ project.source_directory }}</code></p>
+      <p>Output: <code>{{ project.output_directory }}</code></p>
+      <p><a class="browse" href="/dashboard/projects/{{ project.name }}/outputs">Browse outputs</a></p>
+      {% if project.configuration_error %}
+      <p class="error">{{ project.configuration_error }}</p>
+      {% endif %}
+    </section>
+    {% if project.buildable %}
+    <section class="panel">
+      <h2>Build</h2>
+      <div class="build-controls">
+        <label>Kit
+          <select class="kit">
+            {% for kit in project.kits %}
+            <option value="{{ kit }}">{{ kit | title }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label>Variant
+          <select class="variant">
+            {% for variant in project.variants %}
+            <option value="{{ variant }}">{{ variant }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label>Target
+          <select class="target">
+            <option value="all">All</option>
+          </select>
+        </label>
+        <label class="test-option">
+          <input type="checkbox" class="run-tests">
+          Run tests after build
+        </label>
+        <button type="button" class="build">Build</button>
+      </div>
+      <section class="test-results" hidden aria-live="polite">
+        <div class="test-chart" role="img"></div>
+        <div>
+          <h3>Test results</h3>
+          <p class="test-counts"></p>
+        </div>
+      </section>
+      <pre class="build-console" role="log" aria-live="polite"></pre>
+    </section>
+    {% else %}
+    <section class="panel">
+      <p>No supported build system found.</p>
+    </section>
+    {% endif %}
+    <section class="panel">
+      <div>
+        <h2>Build history</h2>
+        <p class="history-summary">No completed builds yet.</p>
+      </div>
+      <div class="history-grid">
+        <div class="chart-card">
+          <h3>Build duration</h3>
+          <svg class="history-chart duration-chart" viewBox="0 0 520 190"
+               role="img" aria-label="Build duration over time"></svg>
+          <div class="chart-legend duration-legend" aria-label="Build duration kit legend"></div>
+        </div>
+        <div class="chart-card">
+          <h3>Test pass rate</h3>
+          <svg class="history-chart tests-chart" viewBox="0 0 520 190"
+               role="img" aria-label="Test pass rate over time"></svg>
+          <div class="chart-legend tests-legend" aria-label="Test pass rate kit legend"></div>
+        </div>
+      </div>
+      <div class="history-table-wrap">
+        <table class="history-table">
+          <thead>
+            <tr>
+              <th>When</th>
+              <th>Kit</th>
+              <th>Variant / target</th>
+              <th>Duration</th>
+              <th>Tests</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody class="history-rows"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+  <script src="/static/themes.js?v=2"></script>
+  <script>
+    const projectElement = document.querySelector("[data-project]");
+    const project = projectElement.dataset.project;
+    const kit = projectElement.querySelector(".kit");
+    const variant = projectElement.querySelector(".variant");
+    const target = projectElement.querySelector(".target");
+    const consoleElement = projectElement.querySelector(".build-console");
+    const buildButton = projectElement.querySelector(".build");
+    const runTests = projectElement.querySelector(".run-tests");
+    const testResults = projectElement.querySelector(".test-results");
+    const historySummary = projectElement.querySelector(".history-summary");
+    const historyRows = projectElement.querySelector(".history-rows");
+
+    const renderTestResults = (summary) => {
+      if (!summary) return;
+      const chart = testResults.querySelector(".test-chart");
+      const counts = testResults.querySelector(".test-counts");
+      const passedEnd = summary.total ? summary.passed / summary.total * 100 : 0;
+      const failedEnd = summary.total
+        ? passedEnd + summary.failed / summary.total * 100
+        : 0;
+      chart.style.background =
+        `conic-gradient(var(--success) 0 ${passedEnd}%, ` +
+        `var(--danger) ${passedEnd}% ${failedEnd}%, ` +
+        `var(--muted) ${failedEnd}% 100%)`;
+      chart.dataset.label = `${summary.passed}/${summary.total}`;
+      chart.setAttribute(
+        "aria-label",
+        `${summary.passed} passed, ${summary.failed} failed, ${summary.skipped} skipped`
+      );
+      counts.innerHTML =
+        `<span class="test-pass">${summary.passed} passed</span>` +
+        `<span class="test-fail">${summary.failed} failed</span>` +
+        `<span class="test-skip">${summary.skipped} skipped</span>` +
+        `<span>${summary.duration.toFixed(3)} seconds</span>`;
+      testResults.hidden = false;
+    };
+
+    const svgElement = (tag, attributes = {}) => {
+      const element = document.createElementNS("http://www.w3.org/2000/svg", tag);
+      for (const [name, value] of Object.entries(attributes)) {
+        element.setAttribute(name, value);
+      }
+      return element;
+    };
+
+    const kitColors = [
+      "#58a6ff",
+      "#d29922",
+      "#a371f7",
+      "#3fb950",
+      "#f778ba",
+      "#db6d28",
+      "#2f81f7",
+      "#bf8700"
+    ];
+    const kitColor = (name, kits) => kitColors[kits.indexOf(name) % kitColors.length];
+
+    const renderTrendChart = (svg, legend, points, formatter) => {
+      svg.replaceChildren();
+      legend.replaceChildren();
+      if (!points.length) {
+        const label = svgElement("text", {
+          x: "260",
+          y: "96",
+          "text-anchor": "middle",
+          class: "chart-label"
+        });
+        label.textContent = "No data yet";
+        svg.append(label);
+        return;
+      }
+
+      const width = 520;
+      const height = 190;
+      const padding = {left: 48, right: 18, top: 18, bottom: 36};
+      const chartWidth = width - padding.left - padding.right;
+      const chartHeight = height - padding.top - padding.bottom;
+      const maxValue = Math.max(...points.map((point) => point.value), 1);
+      const kits = [...new Set(points.map((point) => point.kit))];
+      for (let index = 0; index <= 4; index += 1) {
+        const y = padding.top + chartHeight * index / 4;
+        svg.append(svgElement("line", {
+          x1: padding.left,
+          y1: y,
+          x2: width - padding.right,
+          y2: y,
+          class: "chart-grid"
+        }));
+        const label = svgElement("text", {
+          x: padding.left - 7,
+          y: y + 4,
+          "text-anchor": "end",
+          class: "chart-label"
+        });
+        label.textContent = formatter(maxValue * (4 - index) / 4);
+        svg.append(label);
+      }
+
+      const coordinates = points.map((point, index) => {
+        const x = points.length === 1
+          ? padding.left + chartWidth / 2
+          : padding.left + chartWidth * index / (points.length - 1);
+        const y = padding.top + chartHeight * (1 - point.value / maxValue);
+        return {x, y, point};
+      });
+
+      coordinates.forEach(({x, y, point}) => {
+        const circle = svgElement("circle", {
+          cx: x,
+          cy: y,
+          r: 5,
+          class: "chart-point",
+          fill: kitColor(point.kit, kits)
+        });
+        if (point.status === "failed") {
+          circle.setAttribute("stroke", "var(--danger)");
+          circle.setAttribute("stroke-width", "4");
+        }
+        const title = svgElement("title");
+        title.textContent =
+          `${new Date(point.finished_at).toLocaleString()}: ${formatter(point.value)}`;
+        circle.append(title);
+        if (point.status === "failed") {
+          circle.style.stroke = "var(--danger)";
+          circle.style.strokeWidth = "4";
+        }
+        svg.append(circle);
+      });
+
+      for (const name of kits) {
+        const kitCoordinates = coordinates.filter(
+          ({point}) => point.kit === name
+        );
+        const line = svgElement("polyline", {
+          points: kitCoordinates.map(({x, y}) => `${x},${y}`).join(" "),
+          class: "chart-line",
+          stroke: kitColor(name, kits)
+        });
+        svg.insertBefore(line, svg.firstChild?.nextSibling ?? null);
+
+        const item = document.createElement("span");
+        item.className = "chart-legend-item";
+        const swatch = document.createElement("span");
+        swatch.className = "chart-legend-swatch";
+        swatch.style.background = kitColor(name, kits);
+        item.append(swatch, document.createTextNode(name));
+        legend.append(item);
+      }
+
+      [0, coordinates.length - 1].forEach((index) => {
+        if (index >= coordinates.length) return;
+        const label = svgElement("text", {
+          x: coordinates[index].x,
+          y: height - 10,
+          "text-anchor": index === 0 ? "start" : "end",
+          class: "chart-label"
+        });
+        label.textContent = new Date(points[index].finished_at)
+          .toLocaleDateString([], {month: "short", day: "numeric"});
+        svg.append(label);
+      });
+    };
+
+    const renderHistory = (history) => {
+      const builds = history.builds.slice(-30);
+      if (!builds.length) {
+        historySummary.textContent = "No completed builds yet.";
+        renderTrendChart(
+          projectElement.querySelector(".duration-chart"),
+          projectElement.querySelector(".duration-legend"),
+          [], () => ""
+        );
+        renderTrendChart(
+          projectElement.querySelector(".tests-chart"),
+          projectElement.querySelector(".tests-legend"),
+          [], () => ""
+        );
+        return;
+      }
+
+      const successful = builds.filter((build) => build.status === "succeeded").length;
+      historySummary.textContent =
+        `${history.builds.length} builds recorded — ${successful}/${builds.length} ` +
+        `recent builds succeeded.`;
+      renderTrendChart(
+        projectElement.querySelector(".duration-chart"),
+        projectElement.querySelector(".duration-legend"),
+        builds.map((build) => ({
+          value: build.duration_seconds,
+          status: build.status,
+          kit: build.kit,
+          finished_at: build.finished_at
+        })),
+        (value) => `${value.toFixed(value < 10 ? 1 : 0)}s`
+      );
+      const testedBuilds = builds.filter((build) => build.tests);
+      renderTrendChart(
+        projectElement.querySelector(".tests-chart"),
+        projectElement.querySelector(".tests-legend"),
+        testedBuilds.map((build) => ({
+          value: build.tests.total
+            ? build.tests.passed / build.tests.total * 100
+            : 0,
+          status: build.tests.failed ? "failed" : build.status,
+          kit: build.kit,
+          finished_at: build.finished_at
+        })),
+        (value) => `${Math.round(value)}%`
+      );
+
+      historyRows.replaceChildren();
+      for (const build of history.builds.slice().reverse().slice(0, 10)) {
+        const row = document.createElement("tr");
+        const values = [
+          new Date(build.finished_at).toLocaleString(),
+          build.kit,
+          `${build.variant} / ${build.target}`,
+          `${build.duration_seconds.toFixed(2)}s`,
+          build.tests
+            ? `${build.tests.passed}/${build.tests.total}`
+            : "—"
+        ];
+        for (const value of values) {
+          const cell = document.createElement("td");
+          cell.textContent = value;
+          row.append(cell);
+        }
+        const status = document.createElement("td");
+        status.textContent = build.status === "succeeded" ? "Succeeded" : "Failed";
+        status.className =
+          `history-status history-${build.status}`;
+        row.append(status);
+        historyRows.append(row);
+      }
+    };
+
+    const loadHistory = async () => {
+      try {
+        const response = await fetch(`/api/projects/${encodeURIComponent(project)}/history`);
+        if (!response.ok) throw new Error(await response.text());
+        renderHistory(await response.json());
+      } catch (error) {
+        historySummary.textContent = `Could not load build history: ${error.message}`;
+      }
+    };
+
+    const refreshTargets = async () => {
+      target.disabled = true;
+      try {
+        const response = await fetch(
+          `/api/projects/${encodeURIComponent(project)}/options` +
+          `?kit=${encodeURIComponent(kit.value)}` +
+          `&variant=${encodeURIComponent(variant.value)}`
+        );
+        if (!response.ok) throw new Error(await response.text());
+        const options = await response.json();
+        target.replaceChildren();
+        for (const value of options.targets) {
+          const option = document.createElement("option");
+          option.value = value;
+          option.textContent = value === "all" ? "All" : value;
+          target.append(option);
+        }
+        target.disabled = false;
+        if (options.error) consoleElement.textContent = options.error;
+      } catch (error) {
+        consoleElement.textContent = `Could not load build targets: ${error}`;
+      }
+    };
+
+    if (kit && variant && target) {
+      kit.addEventListener("change", refreshTargets);
+      variant.addEventListener("change", refreshTargets);
+      refreshTargets();
+    }
+
+    if (buildButton) {
+      buildButton.addEventListener("click", async () => {
+        buildButton.disabled = true;
+        consoleElement.textContent = "";
+        testResults.hidden = true;
+        try {
+          const response = await fetch(`/api/projects/${encodeURIComponent(project)}/build`, {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({
+              kit: kit.value,
+              variant: variant.value,
+              target: target.value,
+              run_tests: runTests.checked
+            })
+          });
+          if (!response.ok) throw new Error(await response.text());
+          const job = await response.json();
+          let offset = 0;
+          while (true) {
+            const logResponse = await fetch(
+              `/api/logs/${encodeURIComponent(job.id)}?offset=${offset}`
+            );
+            if (!logResponse.ok) throw new Error(await logResponse.text());
+            const update = await logResponse.json();
+            if (update.log) {
+              consoleElement.textContent += update.log;
+              consoleElement.scrollTop = consoleElement.scrollHeight;
+            }
+            offset = update.next_offset;
+            renderTestResults(update.tests);
+            if (update.finished) {
+              consoleElement.textContent +=
+                `\nBuild ${update.status} (exit ${update.return_code}).\n`;
+              consoleElement.scrollTop = consoleElement.scrollHeight;
+              loadHistory();
+              break;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 300));
+          }
+        } catch (error) {
+          consoleElement.textContent += `\nBuild request failed: ${error}\n`;
+        } finally {
+          buildButton.disabled = false;
+        }
+      });
+    }
+    loadHistory();
+  </script>
+</body>
+</html>

@@ -2,6 +2,7 @@ from fastapi import APIRouter, HTTPException, Query, status
 
 from .projects import (
     BuildJob,
+    BuildHistory,
     BuildLog,
     BuildRequest,
     CreateProjectRequest,
@@ -16,6 +17,7 @@ from .projects import (
     get_build_log,
     get_output_listing,
     get_project_build_options,
+    get_project_build_history,
     get_project_snapshot,
     remove_project,
     start_project_build,
@@ -58,9 +60,10 @@ def add_project(request: CreateProjectRequest) -> ProjectStatus:
             else None
         )
         return create_project(
-            request.name,
-            request.source_directory,
-            sudo_password,
+            name=request.name,
+            source_directory=request.source_directory,
+            sudo_password=sudo_password,
+            crate_directory=request.crate_directory,
         )
     except FileExistsError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -103,7 +106,13 @@ def create_project_build(name: str, request: BuildRequest) -> BuildJob:
         raise HTTPException(status_code=400, detail="Requested variant is not available")
     if request.target not in options.targets:
         raise HTTPException(status_code=400, detail="Requested target is not available")
-    job = start_project_build(name, request.kit, request.variant, request.target)
+    job = start_project_build(
+        name,
+        request.kit,
+        request.variant,
+        request.target,
+        request.run_tests,
+    )
     if job is None:
         raise HTTPException(status_code=404, detail="Project not found")
     return job
@@ -131,6 +140,14 @@ def read_project_build_options(
     if options is None:
         raise HTTPException(status_code=404, detail="Project not found")
     return options
+
+
+@router.get("/projects/{name}/history", response_model=BuildHistory)
+def read_project_build_history(name: str) -> BuildHistory:
+    history = get_project_build_history(name)
+    if history is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return history
 
 
 @router.get("/projects/{name}/outputs", response_model=OutputListing)

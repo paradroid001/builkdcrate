@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import threading
 import uuid
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,6 +42,7 @@ class ProjectSnapshot(BaseModel):
 class CreateProjectRequest(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9_.-]+$")
     source_directory: str | None = None
+    crate_directory: str | None = None
     sudo_password: SecretStr | None = Field(default=None, repr=False)
 
 
@@ -63,6 +65,34 @@ class BuildRequest(BaseModel):
     kit: str = Field(default="linux", pattern=r"^[A-Za-z0-9_.-]+$")
     variant: Literal["Debug", "Release", "RelWithDebInfo", "MinSizeRel"] = "Debug"
     target: str = Field(default="all", pattern=r"^[A-Za-z0-9_.:+/-]+$")
+    run_tests: bool = False
+
+
+class TestSummary(BaseModel):
+    total: int
+    passed: int
+    failed: int
+    skipped: int
+    duration: float
+
+
+class BuildHistoryEntry(BaseModel):
+    id: str
+    kit: str
+    variant: str
+    target: str
+    run_tests: bool
+    status: Literal["succeeded", "failed"]
+    return_code: int | None
+    started_at: datetime
+    finished_at: datetime
+    duration_seconds: float
+    tests: TestSummary | None = None
+
+
+class BuildHistory(BaseModel):
+    project: str
+    builds: list[BuildHistoryEntry]
 
 
 class BuildJob(BaseModel):
@@ -71,6 +101,7 @@ class BuildJob(BaseModel):
     kit: str
     variant: str
     target: str
+    run_tests: bool = False
     status: Literal["queued", "running", "succeeded", "failed"]
     output_directory: str
     commands: list[list[str]]
@@ -87,6 +118,7 @@ class BuildLog(BaseModel):
     next_offset: int
     finished: bool
     return_code: int | None
+    tests: TestSummary | None = None
 
 
 class OutputEntry(BaseModel):
@@ -132,6 +164,7 @@ class _BuildRecord:
 _build_records: dict[str, _BuildRecord] = {}
 _build_records_lock = threading.Lock()
 _project_management_lock = threading.Lock()
+_history_lock = threading.Lock()
 
 
 def get_projects_root() -> Path:
@@ -178,6 +211,7 @@ def create_project(
     name: str,
     source_directory: str | None = None,
     sudo_password: str | None = None,
+    crate_directory: str | None = None,
 ) -> ProjectStatus:
     if not name or name in {".", ".."} or Path(name).name != name:
         raise ValueError("Invalid project name")
@@ -188,40 +222,48 @@ def create_project(
     if project_root.exists():
         raise FileExistsError(f"Project '{name}' already exists")
 
-    source = None
-    if source_directory:
-        source = Path(source_directory).expanduser().resolve()
-        if not source.is_dir():
-            raise FileNotFoundError(
-                f"Source directory does not exist: {source_directory}"
-            )
+    directories = {}
+    for kind, directory in (("src", source_directory), ("crate", crate_directory)):
+        if directory:
+            path = Path(directory).expanduser().resolve()
+            if not path.is_dir():
+                raise FileNotFoundError(
+                    f"{kind} directory does not exist: {directory}"
+                )
+            directories[kind] = path
 
     with _project_management_lock:
         if project_root.exists():
             raise FileExistsError(f"Project '{name}' already exists")
         project_root.mkdir()
-        conf = project_root / "conf"
         src = project_root / "src"
-        output = project_root / "bin"
-        mounted = False
+        crate = project_root / "crate"
+        conf = crate / "conf"
+        output = crate / "bin"
+        mounted: list[Path] = []
         try:
-            conf.mkdir()
+            crate.mkdir()
             src.mkdir()
-            output.mkdir()
-            if source is not None:
-                _mount_source(source, src, sudo_password)
-                mounted = True
+            for kind, target in (("src", src), ("crate", crate)):
+                if kind in directories:
+                    _mount_directory(directories[kind], target, sudo_password)
+                    mounted.append(target)
+            conf.mkdir(exist_ok=True)
+            output.mkdir(exist_ok=True)
             build_system = _build_system(src)
             kits = _available_kits(src, build_system)
-        except Exception:
-            if mounted:
+        except Exception as creation_error:
+            unmount_errors = []
+            for target in reversed(mounted):
                 try:
-                    _unmount_source(src, sudo_password)
+                    _unmount_directory(target, sudo_password)
                 except OSError as unmount_error:
-                    raise OSError(
-                        f"Project creation failed and source could not be unmounted: "
-                        f"{unmount_error}"
-                    ) from unmount_error
+                    unmount_errors.append(str(unmount_error))
+            if unmount_errors:
+                raise OSError(
+                    f"Project creation failed: {creation_error}; "
+                    f"cleanup failed: {'; '.join(unmount_errors)}"
+                ) from creation_error
             shutil.rmtree(project_root)
             raise
 
@@ -247,7 +289,8 @@ def remove_project(name: str, sudo_password: str | None = None) -> None:
         raise FileNotFoundError(f"Project '{name}' does not exist")
 
     with _project_management_lock:
-        _unmount_source(project_root / "src", sudo_password)
+        _unmount_directory(project_root / "crate", sudo_password)
+        _unmount_directory(project_root / "src", sudo_password)
         shutil.rmtree(project_root)
 
 
@@ -274,7 +317,7 @@ def _run_sudo_helper(
     )
 
 
-def _mount_source(
+def _mount_directory(
     source: Path,
     target: Path,
     sudo_password: str | None = None,
@@ -283,33 +326,35 @@ def _mount_source(
     result = _run_sudo_helper(
         "mount",
         project,
+        target.name,
         str(source),
         sudo_password=sudo_password,
     )
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
         raise OSError(
-            f"Could not mount source directory: {detail}"
+            f"Could not mount {target.name} directory: {detail}"
             if detail
-            else "Could not mount source directory"
+            else f"Could not mount {target.name} directory"
         )
 
 
-def _unmount_source(source: Path, sudo_password: str | None = None) -> None:
-    if not os.path.ismount(source):
+def _unmount_directory(target: Path, sudo_password: str | None = None) -> None:
+    if not os.path.ismount(target):
         return
-    project = source.parent.name
+    project = target.parent.name
     result = _run_sudo_helper(
         "umount",
         project,
+        target.name,
         sudo_password=sudo_password,
     )
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
         raise OSError(
-            f"Could not unmount project source: {detail}"
+            f"Could not unmount project {target.name}: {detail}"
             if detail
-            else "Could not unmount project source"
+            else f"Could not unmount project {target.name}"
         )
 
 
@@ -411,7 +456,7 @@ def _write_json(path: Path, value: dict) -> None:
 
 
 def _project_kits(project: Path, create: bool = True) -> list[KitDefinition]:
-    conf = project.parent / "conf"
+    conf = project.parent / "crate" / "conf"
     conf.mkdir(parents=True, exist_ok=True)
     kit_path = conf / "kits.json"
     if not kit_path.exists():
@@ -477,8 +522,9 @@ def get_project_snapshot() -> ProjectSnapshot:
         source = project_root / "src"
         if not source.is_dir():
             continue
-        configuration = project_root / "conf"
-        output = project_root / "bin"
+        crate = project_root / "crate"
+        configuration = crate / "conf"
+        output = crate / "bin"
         build_system = _build_system(source)
         try:
             configuration.mkdir(parents=True, exist_ok=True)
@@ -656,14 +702,87 @@ def _run_job(record: _BuildRecord) -> None:
             )
             if follow_up is not None:
                 commands.append(follow_up)
+                if record.job.run_tests and record.build_system == "cmake":
+                    commands.append([
+                        "cmake",
+                        "--build",
+                        str(record.output_directory),
+                        "--parallel",
+                    ])
+                    commands.append([
+                        "ctest",
+                        "--test-dir",
+                        str(record.output_directory),
+                        "--output-on-failure",
+                        "--output-junit",
+                        str(
+                            record.log_path.with_name(
+                                f"{record.job.id}-tests.xml"
+                            )
+                        ),
+                    ])
 
     with record.lock:
         record.job.return_code = return_code
         record.job.status = "succeeded" if return_code == 0 else "failed"
         record.job.finished_at = datetime.now(timezone.utc)
+    try:
+        _append_build_history(record)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        _append_log(record, f"Could not save build history: {exc}\n")
+        with record.lock:
+            record.job.return_code = 1
+            record.job.status = "failed"
+    with record.lock:
         _write_json(
             record.log_path.with_suffix(".json"),
             {"job": record.job.model_dump(mode="json")},
+        )
+
+
+def _append_build_history(record: _BuildRecord) -> None:
+    with record.lock:
+        job = record.job.model_copy(deep=True)
+        test_report = record.log_path.with_name(f"{job.id}-tests.xml")
+        tests = _read_test_summary(test_report) if test_report.exists() else None
+    if job.finished_at is None:
+        raise ValueError("Cannot record a build that has not finished")
+
+    entry = BuildHistoryEntry(
+        id=job.id,
+        kit=job.kit,
+        variant=job.variant,
+        target=job.target,
+        run_tests=job.run_tests,
+        status=job.status if job.status in {"succeeded", "failed"} else "failed",
+        return_code=job.return_code,
+        started_at=job.created_at,
+        finished_at=job.finished_at,
+        duration_seconds=max(
+            (job.finished_at - job.created_at).total_seconds(),
+            0.0,
+        ),
+        tests=tests,
+    )
+    history_path = record.project_directory.parent / "crate" / "history.json"
+    with _history_lock:
+        if history_path.exists():
+            payload = json.loads(history_path.read_text(encoding="utf-8"))
+            existing = [
+                BuildHistoryEntry.model_validate(item)
+                for item in payload.get("builds", [])
+            ]
+        else:
+            existing = []
+        existing.append(entry)
+        _write_json(
+            history_path,
+            {
+                "project": record.job.project,
+                "builds": [
+                    item.model_dump(mode="json") for item in existing
+                ],
+            },
         )
 
 
@@ -672,15 +791,17 @@ def start_project_build(
     kit: str,
     variant: str,
     target: str = "all",
+    run_tests: bool = False,
 ) -> BuildJob | None:
     project = _resolve_project(name)
     if project is None:
         return None
 
     project_root = project.parent
-    conf = project_root / "conf"
-    (conf / "logs").mkdir(parents=True, exist_ok=True)
-    output = project_root / "bin" / kit / variant
+    crate = project_root / "crate"
+    logs = crate / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    output = crate / "bin" / kit / variant
     output.mkdir(parents=True, exist_ok=True)
     build_system = _build_system(project)
     kit_definition = next(
@@ -706,6 +827,7 @@ def start_project_build(
         kit=kit,
         variant=variant,
         target=target,
+        run_tests=run_tests,
         status="queued" if commands else "failed",
         output_directory=str(output),
         commands=commands,
@@ -718,7 +840,7 @@ def start_project_build(
         project_directory=project,
         output_directory=output,
         build_system=build_system or "",
-        log_path=conf / "logs" / f"{job.id}.log",
+        log_path=logs / f"{job.id}.log",
     )
     _append_log(record, f"Queued {kit}/{variant} build for {name} target {target}.\n")
     with _build_records_lock:
@@ -732,7 +854,27 @@ def start_project_build(
         ).start()
     else:
         _append_log(record, "No supported build system found.\n")
+        try:
+            _append_build_history(record)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            _append_log(record, f"Could not save build history: {exc}\n")
     return job.model_copy(deep=True)
+
+
+def get_project_build_history(name: str) -> BuildHistory | None:
+    project = _resolve_project(name)
+    if project is None:
+        return None
+    history_path = project.parent / "crate" / "history.json"
+    if not history_path.exists():
+        return BuildHistory(project=name, builds=[])
+
+    payload = json.loads(history_path.read_text(encoding="utf-8"))
+    builds = [
+        BuildHistoryEntry.model_validate(item)
+        for item in payload.get("builds", [])
+    ]
+    return BuildHistory(project=name, builds=builds)
 
 
 def get_project_build_options(
@@ -773,7 +915,9 @@ def get_project_build_options(
     error = None
     if build_system == "cmake" and selected_kit and selected_variant:
         project_root = project.parent
-        output = project_root / "bin" / selected_kit / selected_variant
+        output = (
+            project_root / "crate" / "bin" / selected_kit / selected_variant
+        )
         output.mkdir(parents=True, exist_ok=True)
         commands = _commands_for(
             build_system,
@@ -838,7 +982,7 @@ def get_output_listing(project_name: str, relative_path: str = "") -> OutputList
     project = _resolve_project(project_name)
     if project is None:
         return None
-    project_output = (project.parent / "bin").resolve()
+    project_output = (project.parent / "crate" / "bin").resolve()
     requested = (project_output / relative_path).resolve()
     if requested != project_output and project_output not in requested.parents:
         return None
@@ -875,7 +1019,7 @@ def get_build_log(build_id: str, offset: int = 0) -> BuildLog | None:
             log_path = record.log_path
     else:
         root = get_projects_root()
-        matches = list(root.glob(f"*/conf/logs/{build_id}.json"))
+        matches = list(root.glob(f"*/crate/logs/{build_id}.json"))
         if len(matches) != 1:
             return None
         metadata = json.loads(matches[0].read_text(encoding="utf-8"))
@@ -886,6 +1030,8 @@ def get_build_log(build_id: str, offset: int = 0) -> BuildLog | None:
         return None
     data = log_path.read_bytes()
     safe_offset = min(max(offset, 0), len(data))
+    test_report = log_path.with_name(f"{job.id}-tests.xml")
+    tests = _read_test_summary(test_report) if test_report.exists() else None
     return BuildLog(
         id=job.id,
         status=job.status,
@@ -894,6 +1040,30 @@ def get_build_log(build_id: str, offset: int = 0) -> BuildLog | None:
         next_offset=len(data),
         finished=job.finished_at is not None,
         return_code=job.return_code,
+        tests=tests,
+    )
+
+
+def _read_test_summary(path: Path) -> TestSummary | None:
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return None
+
+    suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+    if not suites:
+        return None
+    total = sum(int(suite.get("tests", "0")) for suite in suites)
+    failed = sum(int(suite.get("failures", "0")) for suite in suites)
+    failed += sum(int(suite.get("errors", "0")) for suite in suites)
+    skipped = sum(int(suite.get("skipped", "0")) for suite in suites)
+    duration = sum(float(suite.get("time", "0")) for suite in suites)
+    return TestSummary(
+        total=total,
+        passed=max(total - failed - skipped, 0),
+        failed=failed,
+        skipped=skipped,
+        duration=duration,
     )
 
 

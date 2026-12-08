@@ -4,64 +4,40 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Buildcrate tool dashboard</title>
+  <link rel="stylesheet" href="/static/themes.css?v=2">
   <style>
-    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
-    body { margin: 0; background: #15171a; color: #e8eaed; }
+    body { margin: 0; }
     main { max-width: 1100px; margin: 0 auto; padding: 2rem; }
     header { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem; }
     h1 { margin-bottom: .25rem; }
     button { cursor: pointer; padding: .55rem .8rem; }
-    .system, li, section { border: 1px solid #45494f; border-radius: .5rem; }
+    .system, li, section { border: 1px solid var(--border); border-radius: .5rem; }
     .system { margin: 1.5rem 0; padding: 1rem; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; }
     section { padding: 1rem; }
     h2 { margin-top: 0; }
     .tools { list-style: none; margin: 0; padding: 0; display: grid; gap: .6rem; }
-    li { padding: .75rem; border-left: .25rem solid #ef5350; }
-    li.available { border-left-color: #66bb6a; }
+    li { padding: .75rem; border-left: .25rem solid var(--danger); }
+    li.available { border-left-color: var(--success); }
     li > div { display: flex; justify-content: space-between; gap: 1rem; }
     li p { margin: .4rem 0; overflow-wrap: anywhere; }
-    .command, code { font-family: ui-monospace, monospace; color: #b8c2cc; }
-    .project { padding: 1rem; border-left-color: #64b5f6; }
+    .command, code { font-family: ui-monospace, monospace; color: var(--muted); }
+    .project { padding: 1rem; border-left-color: var(--accent-soft); }
     .project button { margin-top: .75rem; }
     .project-heading { align-items: center; }
-    .project-actions { justify-content: flex-end; }
+    .project-link { color: var(--accent); font-size: 1.1rem; text-decoration: none; }
+    .project-link:hover { text-decoration: underline; }
     .create-project { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; margin: 1rem 0; }
     .create-project label { display: grid; gap: .25rem; }
     .source-picker { display: flex; align-items: end; gap: .35rem; }
     input { padding: .55rem; }
-    dialog { min-width: min(32rem, 90vw); color: inherit; background: #1f2226; }
+    dialog { min-width: min(32rem, 90vw); color: inherit; background: var(--surface-raised); }
     dialog::backdrop { background: rgb(0 0 0 / 65%); }
     .directory-list { max-height: 20rem; overflow: auto; padding: 0; list-style: none; }
-    .directory-list li { cursor: pointer; border-left-color: #64b5f6; }
+    .directory-list li { cursor: pointer; border-left-color: var(--accent-soft); }
     .directory-actions { display: flex; justify-content: space-between; gap: .75rem; }
     [hidden] { display: none !important; }
-    .danger { color: #ef9a9a; }
-    .build-controls { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; margin-top: .75rem; }
-    .build-controls label { display: grid; gap: .25rem; }
-    .browse {
-      display: inline-block;
-      padding: .5rem .75rem;
-      border: 1px solid #656a70;
-      border-radius: .25rem;
-      color: #90caf9;
-      text-decoration: none;
-    }
-    .build-console {
-      display: block;
-      min-height: 8rem;
-      max-height: 22rem;
-      overflow: auto;
-      margin-top: .75rem;
-      padding: .75rem;
-      border: 1px solid #45494f;
-      border-radius: .4rem;
-      background: #0b0c0e;
-      color: #d5d8dc;
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-    }
-    .build-console:empty::before { content: "Build log will appear here."; color: #7d858e; }
+    .danger { color: var(--danger); }
   </style>
 </head>
 <body>
@@ -71,7 +47,26 @@
         <h1>Buildcrate tools</h1>
         <p>Generated <time>{{ snapshot.generated_at.isoformat() }}</time></p>
       </div>
-      <button type="button" id="refresh">Refresh</button>
+      <div class="page-actions">
+        <label class="theme-control">Theme
+          <select data-theme-select aria-label="Color theme">
+            <option value="github-dark">GitHub Dark</option>
+            <option value="nord">Nord</option>
+            <option value="terminal">Terminal Green</option>
+            <option value="light">Minimal Light</option>
+            <option value="solarized-dark">Solarized Dark</option>
+            <option value="solarized-light">Solarized Light</option>
+            <option value="dracula">Dracula</option>
+            <option value="synthwave">Synthwave</option>
+            <option value="amber">Industrial Amber</option>
+            <option value="midnight">Midnight Blue</option>
+            <option value="forest">Forest</option>
+            <option value="rose">Rose Light</option>
+            <option value="paper">Paper</option>
+          </select>
+        </label>
+        <button type="button" id="refresh">Refresh</button>
+      </div>
     </header>
     <div class="system">
       <strong>{{ snapshot.hostname }}</strong>
@@ -80,7 +75,7 @@
     <h2>Projects</h2>
     <div class="system">
       Projects root: <code>{{ projects.projects_root }}</code><br>
-      Each project contains <code>conf</code>, <code>src</code>, and <code>bin</code>.
+      Each project contains <code>src</code> and <code>crate</code>; project state and build outputs live in <code>crate</code>.
       <form id="create-project" class="create-project">
         <label>Name
           <input name="name" pattern="[A-Za-z0-9_.-]+" required>
@@ -91,6 +86,12 @@
             <button id="pick-directory" type="button">Browse</button>
           </span>
         </label>
+        <label>Local crate directory (optional)
+          <span class="source-picker">
+            <input id="crate-directory" name="crate_directory" placeholder="/path/to/crate">
+            <button id="pick-crate-directory" type="button">Browse</button>
+          </span>
+        </label>
         <label id="sudo-password-field" hidden>Sudo password
           <input id="sudo-password" type="password" autocomplete="current-password">
         </label>
@@ -99,7 +100,7 @@
       <p id="project-error"></p>
     </div>
     <dialog id="directory-picker">
-      <h2>Choose source directory</h2>
+      <h2 id="directory-title">Choose directory</h2>
       <p><code id="directory-path"></code></p>
       <ul id="directory-list" class="directory-list"></ul>
       <p id="directory-error" class="danger"></p>
@@ -116,49 +117,20 @@
         {% for project in projects.projects %}
         <li class="project available" data-project="{{ project.name }}">
           <div class="project-heading">
-            <strong>{{ project.name }}</strong>
+            <a class="project-link" href="/dashboard/projects/{{ project.name }}">{{ project.name }}</a>
             <button type="button" class="remove-project danger">Remove</button>
           </div>
           <div>
             <span class="command">{{ project.build_system or "unknown" }}</span>
           </div>
-          <p>Configuration: <code>{{ project.configuration_directory }}</code></p>
           <p>Source: <code>{{ project.source_directory }}</code></p>
-          <p>Output: <code>{{ project.output_directory }}</code></p>
-          {% if project.configuration_error %}
-          <p>{{ project.configuration_error }}</p>
-          {% endif %}
-          {% if project.buildable %}
-          <div class="build-controls">
-            <label>Kit
-              <select class="kit">
-                {% for kit in project.kits %}
-                <option value="{{ kit }}">{{ kit | title }}</option>
-                {% endfor %}
-              </select>
-            </label>
-            <label>Variant
-              <select class="variant">
-                {% for variant in project.variants %}
-                <option value="{{ variant }}">{{ variant }}</option>
-                {% endfor %}
-              </select>
-            </label>
-            <label>Target
-              <select class="target">
-                <option value="all">All</option>
-              </select>
-            </label>
-            <button type="button" class="build">Build</button>
-            <a class="browse" href="/dashboard/projects/{{ project.name }}/outputs">Browse outputs</a>
-          </div>
-          <pre class="build-console" role="log" aria-live="polite"></pre>
-          {% else %}
+          <p><a class="project-link" href="/dashboard/projects/{{ project.name }}">Open project &rarr;</a></p>
+          {% if not project.buildable %}
           <p>No supported build system found.</p>
           {% endif %}
         </li>
         {% else %}
-        <li>No projects yet. Add one above, optionally mounting a local source directory.</li>
+        <li>No projects yet. Add one above, optionally mounting local source and crate directories.</li>
         {% endfor %}
       </ul>
     </section>
@@ -183,29 +155,37 @@
       {% endfor %}
     </div>
   </main>
+  <script src="/static/themes.js?v=2"></script>
   <script>
     document.querySelector("#refresh").addEventListener("click", () => window.location.reload());
     const projectError = document.querySelector("#project-error");
     const sudoPassword = document.querySelector("#sudo-password");
     const sudoPasswordField = document.querySelector("#sudo-password-field");
     const sourceDirectory = document.querySelector("#source-directory");
+    const crateDirectory = document.querySelector("#crate-directory");
     const directoryPicker = document.querySelector("#directory-picker");
+    const directoryTitle = document.querySelector("#directory-title");
     const directoryList = document.querySelector("#directory-list");
     const directoryPath = document.querySelector("#directory-path");
     const directoryError = document.querySelector("#directory-error");
     const directoryUp = document.querySelector("#directory-up");
     let selectedDirectory = "/";
     let parentDirectory = null;
+    let activeDirectory = sourceDirectory;
+    let directoryRequest = 0;
 
     const updateSudoPasswordVisibility = () => {
-      sudoPasswordField.hidden = !sourceDirectory.value.trim();
+      sudoPasswordField.hidden = !sourceDirectory.value.trim() && !crateDirectory.value.trim();
       if (sudoPasswordField.hidden) sudoPassword.value = "";
     };
     sourceDirectory.addEventListener("input", updateSudoPasswordVisibility);
+    crateDirectory.addEventListener("input", updateSudoPasswordVisibility);
     updateSudoPasswordVisibility();
 
     const loadDirectory = async (path) => {
+      const request = ++directoryRequest;
       directoryError.textContent = "";
+      document.querySelector("#directory-select").disabled = true;
       try {
         const response = await fetch(`/api/directories?path=${encodeURIComponent(path)}`);
         if (!response.ok) {
@@ -213,10 +193,12 @@
           throw new Error(body?.detail || `Request failed with status ${response.status}`);
         }
         const listing = await response.json();
+        if (request !== directoryRequest) return;
         selectedDirectory = listing.path;
         parentDirectory = listing.parent;
         directoryPath.textContent = listing.path;
         directoryUp.disabled = !listing.parent;
+        document.querySelector("#directory-select").disabled = false;
         directoryList.replaceChildren();
         for (const entry of listing.entries) {
           const item = document.createElement("li");
@@ -228,13 +210,27 @@
           directoryList.append(item);
         }
       } catch (error) {
-        directoryError.textContent = error.message;
+        if (request === directoryRequest) directoryError.textContent = error.message;
       }
     };
 
-    document.querySelector("#pick-directory").addEventListener("click", () => {
+    const openDirectoryPicker = (input, title) => {
+      activeDirectory = input;
+      directoryTitle.textContent = title;
+      selectedDirectory = "";
+      parentDirectory = null;
+      directoryPath.textContent = "";
+      directoryList.replaceChildren();
+      directoryUp.disabled = true;
+      document.querySelector("#directory-select").disabled = true;
       directoryPicker.showModal();
-      loadDirectory(sourceDirectory.value.trim() || "/projects");
+      loadDirectory(input.value.trim() || "/projects");
+    };
+    document.querySelector("#pick-directory").addEventListener("click", () => {
+      openDirectoryPicker(sourceDirectory, "Choose source directory");
+    });
+    document.querySelector("#pick-crate-directory").addEventListener("click", () => {
+      openDirectoryPicker(crateDirectory, "Choose crate directory");
     });
     directoryUp.addEventListener("click", () => {
       if (parentDirectory) loadDirectory(parentDirectory);
@@ -243,10 +239,10 @@
       directoryPicker.close();
     });
     document.querySelector("#directory-select").addEventListener("click", () => {
-      sourceDirectory.value = selectedDirectory;
+      activeDirectory.value = selectedDirectory;
       updateSudoPasswordVisibility();
       directoryPicker.close();
-      sourceDirectory.focus();
+      activeDirectory.focus();
     });
 
     const requestJson = async (url, options) => {
@@ -262,6 +258,7 @@
       const form = event.currentTarget;
       const data = new FormData(form);
       const selectedSourceDirectory = data.get("source_directory").trim();
+      const selectedCrateDirectory = data.get("crate_directory").trim();
       const password = sudoPassword.value;
       try {
         await requestJson("/api/projects", {
@@ -270,6 +267,7 @@
           body: JSON.stringify({
             name: data.get("name"),
             source_directory: selectedSourceDirectory || null,
+            crate_directory: selectedCrateDirectory || null,
             sudo_password: password || null
           })
         });
@@ -291,91 +289,6 @@
           window.location.reload();
         } catch (error) {
           projectError.textContent = `Could not remove project: ${error.message}`;
-        }
-      });
-    });
-    document.querySelectorAll("[data-project]").forEach(async (projectElement) => {
-      const kit = projectElement.querySelector(".kit");
-      const variant = projectElement.querySelector(".variant");
-      const target = projectElement.querySelector(".target");
-      if (!kit || !variant || !target) return;
-
-      const refreshTargets = async () => {
-        target.disabled = true;
-        const project = projectElement.dataset.project;
-        const console = projectElement.querySelector(".build-console");
-        try {
-          const response = await fetch(
-            `/api/projects/${encodeURIComponent(project)}/options` +
-            `?kit=${encodeURIComponent(kit.value)}` +
-            `&variant=${encodeURIComponent(variant.value)}`
-          );
-          if (!response.ok) throw new Error(await response.text());
-          const options = await response.json();
-          target.replaceChildren();
-          for (const value of options.targets) {
-            const option = document.createElement("option");
-            option.value = value;
-            option.textContent = value === "all" ? "All" : value;
-            target.append(option);
-          }
-          target.disabled = false;
-          if (options.error) console.textContent = options.error;
-        } catch (error) {
-          console.textContent = `Could not load build targets: ${error}`;
-        }
-      };
-
-      kit.addEventListener("change", refreshTargets);
-      variant.addEventListener("change", refreshTargets);
-      await refreshTargets();
-    });
-
-    document.querySelectorAll(".build").forEach((button) => {
-      button.addEventListener("click", async () => {
-        const project = button.closest("[data-project]").dataset.project;
-        const projectElement = button.closest("[data-project]");
-        const console = projectElement.querySelector(".build-console");
-        const kit = projectElement.querySelector(".kit").value;
-        const variant = projectElement.querySelector(".variant").value;
-        const target = projectElement.querySelector(".target").value;
-        button.disabled = true;
-        console.textContent = "";
-        try {
-          const response = await fetch(`/api/projects/${encodeURIComponent(project)}/build`, {
-            method: "POST",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({kit, variant, target})
-          });
-          if (!response.ok) {
-            throw new Error(await response.text());
-          }
-          const job = await response.json();
-          let offset = 0;
-          while (true) {
-            const logResponse = await fetch(
-              `/api/logs/${encodeURIComponent(job.id)}?offset=${offset}`
-            );
-            if (!logResponse.ok) {
-              throw new Error(await logResponse.text());
-            }
-            const update = await logResponse.json();
-            if (update.log) {
-              console.textContent += update.log;
-              console.scrollTop = console.scrollHeight;
-            }
-            offset = update.next_offset;
-            if (update.finished) {
-              console.textContent += `\nBuild ${update.status} (exit ${update.return_code}).\n`;
-              console.scrollTop = console.scrollHeight;
-              break;
-            }
-            await new Promise((resolve) => setTimeout(resolve, 300));
-          }
-        } catch (error) {
-          console.textContent += `\nBuild request failed: ${error}\n`;
-        } finally {
-          button.disabled = false;
         }
       });
     });

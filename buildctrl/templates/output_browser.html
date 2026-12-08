@@ -4,19 +4,39 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ project }} outputs</title>
+  <link rel="stylesheet" href="/static/themes.css?v=2">
   <style>
-    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
-    body { margin: 0; background: #15171a; color: #e8eaed; }
+    body { margin: 0; }
     main { max-width: 900px; margin: 0 auto; padding: 2rem; }
-    a { color: #90caf9; }
+    a { color: var(--accent); }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
     li { padding: .45rem 0; font-family: ui-monospace, monospace; }
   </style>
 </head>
 <body>
   <main>
-    <p><a href="/dashboard/">&larr; Dashboard</a></p>
-    <h1>{{ project }} outputs</h1>
-    <p><code>/projects/{{ project }}/bin/{{ path }}</code></p>
+    <p><a href="/dashboard/projects/{{ project }}">&larr; {{ project }}</a></p>
+    <header>
+      <h1>{{ project }} outputs</h1>
+      <label class="theme-control">Theme
+        <select data-theme-select aria-label="Color theme">
+          <option value="github-dark">GitHub Dark</option>
+          <option value="nord">Nord</option>
+          <option value="terminal">Terminal Green</option>
+          <option value="light">Minimal Light</option>
+          <option value="solarized-dark">Solarized Dark</option>
+          <option value="solarized-light">Solarized Light</option>
+          <option value="dracula">Dracula</option>
+          <option value="synthwave">Synthwave</option>
+          <option value="amber">Industrial Amber</option>
+          <option value="midnight">Midnight Blue</option>
+          <option value="forest">Forest</option>
+          <option value="rose">Rose Light</option>
+          <option value="paper">Paper</option>
+        </select>
+      </label>
+    </header>
+    <p><code>/projects/{{ project }}/crate/bin/{{ path }}</code></p>
     <ul>
       {% if path %}
       <li><a href="?path={{ path.rsplit('/', 1)[0] if '/' in path else '' }}">..</a></li>
@@ -34,5 +54,6 @@
       {% endfor %}
     </ul>
   </main>
+  <script src="/static/themes.js?v=2"></script>
 </body>
 </html>

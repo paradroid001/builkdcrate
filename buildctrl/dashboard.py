@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from fastapi import Request
 from fastapi.templating import Jinja2Templates
 
@@ -44,4 +44,23 @@ def read_project_outputs(request: Request, name: str, path: str = ""):
             "path": listing.path,
             "entries": listing.entries,
         },
+    )
+
+
+@router.get("/projects/{name}")
+def read_project(request: Request, name: str):
+    project = next(
+        (
+            item
+            for item in get_project_snapshot().projects
+            if item.name == name
+        ),
+        None,
+    )
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return templates.TemplateResponse(
+        request=request,
+        name="project.html",
+        context={"project": project},
     )

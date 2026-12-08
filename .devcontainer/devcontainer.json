@@ -9,8 +9,7 @@
   "mounts": [
     "source=${localWorkspaceFolder}/buildctrl,target=/buildctrl,type=bind"
     //"source=${localWorkspaceFolder}/example,target=/projects/example/src,type=bind",
-    //"source=${localWorkspaceFolder}/.devcontainer/projects/example/conf,target=/projects/example/conf,type=bind",
-    //"source=${localWorkspaceFolder}/.devcontainer/projects/example/bin,target=/projects/example/bin,type=bind"
+    //"source=${localWorkspaceFolder}/.devcontainer/projects/example,target=/projects/example/crate,type=bind"
   ],
   // Keep the container's default CMD, which runs FastAPI in dev mode here.
   "overrideCommand": false,

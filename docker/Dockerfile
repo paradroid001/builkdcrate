@@ -55,8 +55,6 @@ RUN apt-get update && \
     mingw-w64 \
     valgrind \
 # LIBRARIES
-    #catch2 \
-    libncurses-dev \
     libx11-dev \
     mesa-common-dev \
     libglu1-mesa-dev \

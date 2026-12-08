@@ -1,0 +1,156 @@
+# syntax=docker/dockerfile:1
+
+ARG DEBIAN_VERSION=bookworm
+
+FROM debian:${DEBIAN_VERSION}-slim AS toolchains
+
+ARG CMAKE_VERSION=4.4.2
+ARG DOXYGEN_VERSION=1.17.0
+ARG EMSDK_VERSION=6.0.5
+ARG ZIG_VERSION=0.16.0
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        python3 \
+        python3-pip \
+        python3-venv \
+        unzip \
+        wget \
+        xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+
+# Prepare downloaded toolchains outside the final image.
+RUN set -eu; \
+    mkdir -p /opt/cmake; \
+    wget -q "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.sh" -O /tmp/cmake.sh; \
+    chmod +x /tmp/cmake.sh; \
+    /tmp/cmake.sh --skip-license --prefix=/opt/cmake; \
+    rm /tmp/cmake.sh /opt/cmake/man/man1/cmake.1 2>/dev/null || true; \
+    rm -rf /opt/cmake/doc
+
+RUN set -eu; \
+    wget -q "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -O /tmp/zig.tar.xz; \
+    tar -xf /tmp/zig.tar.xz -C /opt; \
+    mv "/opt/zig-x86_64-linux-${ZIG_VERSION}" /opt/zig; \
+    rm /tmp/zig.tar.xz
+
+RUN set -eu; \
+    wget -q "https://www.doxygen.nl/files/doxygen-${DOXYGEN_VERSION}.linux.bin.tar.gz" -O /tmp/doxygen.tar.gz; \
+    tar -xzf /tmp/doxygen.tar.gz -C /opt; \
+    mv "/opt/doxygen-${DOXYGEN_VERSION}" /opt/doxygen; \
+    rm /tmp/doxygen.tar.gz; \
+    rm -rf /opt/doxygen/share /opt/doxygen/html /opt/doxygen/examples
+
+RUN set -eu; \
+    wget -q "https://github.com/emscripten-core/emsdk/archive/refs/tags/${EMSDK_VERSION}.zip" -O /tmp/emsdk.zip; \
+    unzip -q /tmp/emsdk.zip -d /opt; \
+    mv "/opt/emsdk-${EMSDK_VERSION}" /opt/emsdk; \
+    rm /tmp/emsdk.zip; \
+    cd /opt/emsdk; \
+    ./emsdk install "${EMSDK_VERSION}"; \
+    ./emsdk activate "${EMSDK_VERSION}"; \
+    rm -rf /opt/emsdk/zips /opt/emsdk/downloads /opt/emsdk/.git; \
+    find /opt/emsdk -type f \( -name '*.zip' -o -name '*.tar.gz' -o -name '*.tar.xz' \) -delete
+
+COPY ./buildctrl/requirements.txt /tmp/buildctrl-requirements.txt
+RUN python3 -m venv /opt/buildctrl-venv \
+    && /opt/buildctrl-venv/bin/pip install \
+        --no-cache-dir \
+        --requirement /tmp/buildctrl-requirements.txt \
+    && rm /tmp/buildctrl-requirements.txt \
+    && find /opt/buildctrl-venv -type d -name __pycache__ -prune -exec rm -rf {} + \
+    && find /opt/buildctrl-venv -type f -name '*.pyc' -delete
+
+
+FROM debian:${DEBIAN_VERSION}-slim AS runtime
+
+ARG BUILD_USER=buildcrate
+ARG BUILD_USER_UID=1000
+ARG BUILD_USER_GID=1000
+ARG EMSDK_VERSION=6.0.5
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    BUILD_USER=${BUILD_USER} \
+    BUILD_USER_PWD=buildcrate \
+    BUILDCTRL_FASTAPI_MODE=dev \
+    BUILDCRATE_PROJECTS_ROOT=/projects \
+    PATH="/opt/buildctrl-venv/bin:/opt/cmake/bin:/opt/zig:/opt/doxygen/bin:/opt/emsdk/upstream/emscripten:${PATH}"
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        binutils \
+        ca-certificates \
+        curl \
+        file \
+        findutils \
+        gcc \
+        g++ \
+        gdb \
+        git \
+        graphviz \
+        libglu1-mesa-dev \
+        libx11-dev \
+        make \
+        mesa-common-dev \
+        mingw-w64 \
+        mount \
+        python3 \
+        sudo \
+        valgrind \
+        wget \
+        util-linux \
+        xorg-dev \
+    && rm -rf \
+        /var/cache/apt/archives \
+        /var/lib/apt/lists/* \
+        /usr/share/doc/* \
+        /usr/share/man/* \
+    && groupadd --gid "${BUILD_USER_GID}" "${BUILD_USER}" \
+    && useradd \
+        --uid "${BUILD_USER_UID}" \
+        --gid "${BUILD_USER_GID}" \
+        --create-home \
+        --shell /bin/bash \
+        "${BUILD_USER}" \
+    && echo "${BUILD_USER} ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers \
+    && echo "${BUILD_USER}:${BUILD_USER_PWD}" | chpasswd \
+    && mkdir -p /projects \
+    && chown -R "${BUILD_USER}:${BUILD_USER}" /projects
+
+COPY --from=toolchains /opt/cmake /opt/cmake
+COPY --from=toolchains /opt/zig /opt/zig
+COPY --from=toolchains /opt/doxygen /opt/doxygen
+COPY --from=toolchains --chown=${BUILD_USER}:${BUILD_USER} /opt/emsdk /opt/emsdk
+COPY --from=toolchains /opt/buildctrl-venv /opt/buildctrl-venv
+COPY --chown=${BUILD_USER}:${BUILD_USER} ./buildctrl/ /buildctrl/
+COPY --chown=root:root ./docker/buildcrate-mount-helper \
+    /usr/local/libexec/buildcrate-mount-helper
+
+RUN chmod 0755 /usr/local/libexec/buildcrate-mount-helper \
+    && printf '%s\n' \
+        'Defaults!/usr/local/libexec/buildcrate-mount-helper !requiretty' \
+        'buildcrate ALL=(root) NOPASSWD: /usr/local/libexec/buildcrate-mount-helper' \
+        > /etc/sudoers.d/buildcrate-mount \
+    && chmod 0440 /etc/sudoers.d/buildcrate-mount \
+    && ln -s /opt/emsdk "/home/${BUILD_USER}/emsdk" \
+    && ln -s /opt/emsdk "/home/${BUILD_USER}/emsdk-${EMSDK_VERSION}" \
+    && ln -s /opt/zig "/home/${BUILD_USER}/zig" \
+    && ln -s /opt/doxygen "/home/${BUILD_USER}/doxygen" \
+    && chown -h "${BUILD_USER}:${BUILD_USER}" \
+        "/home/${BUILD_USER}/emsdk" \
+        "/home/${BUILD_USER}/emsdk-${EMSDK_VERSION}" \
+        "/home/${BUILD_USER}/zig" \
+        "/home/${BUILD_USER}/doxygen" \
+    && rm -rf /root/.cache
+
+USER ${BUILD_USER}
+WORKDIR /home/${BUILD_USER}
+
+EXPOSE 8000
+
+CMD ["sh", "-c", "if [ \"${BUILDCTRL_FASTAPI_MODE:-run}\" = dev ]; then exec fastapi dev /buildctrl/main.py --reload-dir /buildctrl --port 8000; else exec fastapi run /buildctrl/main.py --port 8000; fi"]

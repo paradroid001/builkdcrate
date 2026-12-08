@@ -5,14 +5,15 @@ set -eu
 projects_root=/projects
 
 usage() {
-    echo "Usage: buildcrate-mount-helper mount PROJECT SOURCE | umount PROJECT" >&2
+    echo "Usage: buildcrate-mount-helper mount PROJECT {src|crate} SOURCE | umount PROJECT {src|crate}" >&2
     exit 2
 }
 
-[ "$#" -ge 2 ] || usage
+[ "$#" -ge 3 ] || usage
 
 action=$1
 project=$2
+kind=$3
 
 case "$project" in
     ""|"."|".."|*[!A-Za-z0-9_.-]*)
@@ -21,20 +22,25 @@ case "$project" in
         ;;
 esac
 
-target="$projects_root/$project/src"
+case "$kind" in
+    src|crate) ;;
+    *) usage ;;
+esac
+
+target="$projects_root/$project/$kind"
 [ -d "$target" ] || {
-    echo "Project source directory does not exist" >&2
+    echo "Project $kind directory does not exist" >&2
     exit 1
 }
 [ ! -L "$target" ] || {
-    echo "Project source directory cannot be a symlink" >&2
+    echo "Project $kind directory cannot be a symlink" >&2
     exit 1
 }
 
 case "$action" in
     mount)
-        [ "$#" -eq 3 ] || usage
-        source=$3
+        [ "$#" -eq 4 ] || usage
+        source=$4
         source=$(readlink -f -- "$source") || {
             echo "Source directory does not exist" >&2
             exit 1
@@ -44,17 +50,17 @@ case "$action" in
             exit 1
         }
         mountpoint -q "$target" && {
-            echo "Project source is already mounted" >&2
+            echo "Project $kind is already mounted" >&2
             exit 1
         }
         [ -z "$(find "$target" -mindepth 1 -maxdepth 1 -print -quit)" ] || {
-            echo "Project source directory is not empty" >&2
+            echo "Project $kind directory is not empty" >&2
             exit 1
         }
         exec mount --bind -- "$source" "$target"
         ;;
     umount)
-        [ "$#" -eq 2 ] || usage
+        [ "$#" -eq 3 ] || usage
         mountpoint -q "$target" || exit 0
         exec umount -- "$target"
         ;;
