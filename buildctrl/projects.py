@@ -13,18 +13,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field
 
 
 DEFAULT_PROJECTS_ROOT = Path("/projects")
 BUILD_TIMEOUT_SECONDS = 120
-MOUNT_HELPER = "/usr/local/libexec/buildcrate-mount-helper"
 
 
 class ProjectStatus(BaseModel):
     name: str
     configuration_directory: str
     source_directory: str
+    source_target: str | None
+    source_available: bool
     output_directory: str
     build_system: str | None
     buildable: bool
@@ -40,14 +41,12 @@ class ProjectSnapshot(BaseModel):
 
 
 class CreateProjectRequest(BaseModel):
-    name: str = Field(pattern=r"^[A-Za-z0-9_.-]+$")
-    source_directory: str | None = None
-    crate_directory: str | None = None
-    sudo_password: SecretStr | None = Field(default=None, repr=False)
+    name: str = Field(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$")
+    source_directory: str = Field(min_length=1)
 
 
-class RemoveProjectRequest(BaseModel):
-    sudo_password: SecretStr | None = Field(default=None, repr=False)
+class UpdateProjectSourceRequest(BaseModel):
+    source_directory: str = Field(min_length=1)
 
 
 class DirectoryEntry(BaseModel):
@@ -173,6 +172,10 @@ def get_projects_root() -> Path:
     ).resolve()
 
 
+def get_crates_root() -> Path:
+    return get_projects_root() / ".crates"
+
+
 def get_directory_listing(path: str = "/") -> DirectoryListing:
     directory = Path(path).expanduser().resolve()
     if not directory.is_dir():
@@ -201,36 +204,47 @@ def _project_directories(root: Path) -> list[Path]:
         (
             project
             for project in root.iterdir()
-            if project.is_dir() and not project.name.startswith(".")
+            if (
+                project.is_dir()
+                and not project.is_symlink()
+                and not project.name.startswith(".")
+            )
         ),
         key=lambda project: project.name,
     )
 
 
-def create_project(
-    name: str,
-    source_directory: str | None = None,
-    sudo_password: str | None = None,
-    crate_directory: str | None = None,
-) -> ProjectStatus:
-    if not name or name in {".", ".."} or Path(name).name != name:
+def _validate_project_name(name: str) -> None:
+    if (
+        not name
+        or name.startswith(".")
+        or name in {".", ".."}
+        or Path(name).name != name
+    ):
         raise ValueError("Invalid project name")
 
-    projects_root = get_projects_root()
-    projects_root.mkdir(parents=True, exist_ok=True)
-    project_root = projects_root / name
+
+def create_project(
+    name: str,
+    source_directory: str,
+) -> ProjectStatus:
+    _validate_project_name(name)
+    if not source_directory.strip():
+        raise ValueError("Source directory is required")
+
+    source = Path(source_directory).expanduser().resolve()
+    if not source.is_dir():
+        raise FileNotFoundError(
+            f"source directory does not exist: {source_directory}"
+        )
+
+    crates_root = get_crates_root()
+    crates_root.mkdir(parents=True, exist_ok=True)
+    if source == crates_root or crates_root in source.parents:
+        raise ValueError("Source directory cannot be inside .crates")
+    project_root = crates_root / name
     if project_root.exists():
         raise FileExistsError(f"Project '{name}' already exists")
-
-    directories = {}
-    for kind, directory in (("src", source_directory), ("crate", crate_directory)):
-        if directory:
-            path = Path(directory).expanduser().resolve()
-            if not path.is_dir():
-                raise FileNotFoundError(
-                    f"{kind} directory does not exist: {directory}"
-                )
-            directories[kind] = path
 
     with _project_management_lock:
         if project_root.exists():
@@ -240,37 +254,28 @@ def create_project(
         crate = project_root / "crate"
         conf = crate / "conf"
         output = crate / "bin"
-        mounted: list[Path] = []
         try:
-            crate.mkdir()
-            src.mkdir()
-            for kind, target in (("src", src), ("crate", crate)):
-                if kind in directories:
-                    _mount_directory(directories[kind], target, sudo_password)
-                    mounted.append(target)
-            conf.mkdir(exist_ok=True)
-            output.mkdir(exist_ok=True)
+            src.symlink_to(source, target_is_directory=True)
+            conf.mkdir(parents=True)
+            output.mkdir()
             build_system = _build_system(src)
             kits = _available_kits(src, build_system)
-        except Exception as creation_error:
-            unmount_errors = []
-            for target in reversed(mounted):
-                try:
-                    _unmount_directory(target, sudo_password)
-                except OSError as unmount_error:
-                    unmount_errors.append(str(unmount_error))
-            if unmount_errors:
+        except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            try:
+                shutil.rmtree(project_root)
+            except OSError as cleanup_error:
                 raise OSError(
-                    f"Project creation failed: {creation_error}; "
-                    f"cleanup failed: {'; '.join(unmount_errors)}"
-                ) from creation_error
-            shutil.rmtree(project_root)
+                    f"Project creation failed: {exc}; "
+                    f"cleanup failed: {cleanup_error}"
+                ) from exc
             raise
 
         return ProjectStatus(
             name=name,
             configuration_directory=str(conf),
             source_directory=str(src),
+            source_target=str(source),
+            source_available=True,
             output_directory=str(output),
             build_system=build_system,
             buildable=bool(kits),
@@ -279,83 +284,69 @@ def create_project(
         )
 
 
-def remove_project(name: str, sudo_password: str | None = None) -> None:
-    if not name or name in {".", ".."} or Path(name).name != name:
-        raise ValueError("Invalid project name")
+def remove_project(name: str) -> None:
+    _validate_project_name(name)
 
-    projects_root = get_projects_root()
-    project_root = (projects_root / name).resolve()
-    if not project_root.is_dir() or project_root.parent != projects_root:
+    crates_root = get_crates_root()
+    project_root = crates_root / name
+    if (
+        not project_root.is_dir()
+        or project_root.is_symlink()
+        or project_root.parent != crates_root
+    ):
         raise FileNotFoundError(f"Project '{name}' does not exist")
 
     with _project_management_lock:
-        _unmount_directory(project_root / "crate", sudo_password)
-        _unmount_directory(project_root / "src", sudo_password)
         shutil.rmtree(project_root)
 
 
-def _run_sudo_helper(
-    action: str,
-    project: str,
-    *arguments: str,
-    sudo_password: str | None = None,
-) -> subprocess.CompletedProcess[str]:
-    command = ["sudo"]
-    password_input = None
-    if sudo_password is None:
-        command.append("-n")
-    else:
-        command.extend(("-S", "-p", ""))
-        password_input = f"{sudo_password}\n"
-    command.extend((MOUNT_HELPER, action, project, *arguments))
-    return subprocess.run(
-        tuple(command),
-        check=False,
-        capture_output=True,
-        text=True,
-        input=password_input,
-    )
+def update_project_source(name: str, source_directory: str) -> ProjectStatus:
+    _validate_project_name(name)
+    if not source_directory.strip():
+        raise ValueError("Source directory is required")
 
+    crates_root = get_crates_root()
+    project_root = crates_root / name
+    if (
+        not project_root.is_dir()
+        or project_root.is_symlink()
+        or project_root.parent != crates_root
+    ):
+        raise FileNotFoundError(f"Project '{name}' does not exist")
 
-def _mount_directory(
-    source: Path,
-    target: Path,
-    sudo_password: str | None = None,
-) -> None:
-    project = target.parent.name
-    result = _run_sudo_helper(
-        "mount",
-        project,
-        target.name,
-        str(source),
-        sudo_password=sudo_password,
-    )
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip()
-        raise OSError(
-            f"Could not mount {target.name} directory: {detail}"
-            if detail
-            else f"Could not mount {target.name} directory"
+    source = Path(source_directory).expanduser().resolve()
+    if not source.is_dir():
+        raise FileNotFoundError(
+            f"source directory does not exist: {source_directory}"
         )
+    if source == crates_root or crates_root in source.parents:
+        raise ValueError("Source directory cannot be inside .crates")
 
+    source_link = project_root / "src"
+    if source_link.exists() and not source_link.is_symlink():
+        raise ValueError("Project source entry is not a symlink")
 
-def _unmount_directory(target: Path, sudo_password: str | None = None) -> None:
-    if not os.path.ismount(target):
-        return
-    project = target.parent.name
-    result = _run_sudo_helper(
-        "umount",
-        project,
-        target.name,
-        sudo_password=sudo_password,
+    temporary_link = project_root / f".src-{uuid.uuid4().hex}"
+    with _project_management_lock:
+        try:
+            temporary_link.symlink_to(source, target_is_directory=True)
+            temporary_link.replace(source_link)
+        except OSError:
+            if temporary_link.is_symlink():
+                temporary_link.unlink()
+            raise
+
+    project = next(
+        (
+            project
+            for project in get_project_snapshot().projects
+            if project.name == name
+        ),
+        None,
     )
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip()
-        raise OSError(
-            f"Could not unmount project {target.name}: {detail}"
-            if detail
-            else f"Could not unmount project {target.name}"
-        )
+    if project is None:
+        raise RuntimeError(f"Could not load repaired project '{name}'")
+    return project
 
 
 def _build_system(project: Path) -> str | None:
@@ -516,29 +507,46 @@ def _available_variants(build_system: str | None) -> list[str]:
 
 
 def get_project_snapshot() -> ProjectSnapshot:
-    projects_root = get_projects_root()
+    crates_root = get_crates_root()
     projects = []
-    for project_root in _project_directories(projects_root):
+    for project_root in _project_directories(crates_root):
         source = project_root / "src"
-        if not source.is_dir():
-            continue
+        source_is_symlink = source.is_symlink()
+        source_available = source.is_dir()
+        source_target = os.readlink(source) if source_is_symlink else None
         crate = project_root / "crate"
         configuration = crate / "conf"
         output = crate / "bin"
-        build_system = _build_system(source)
+        build_system = _build_system(source) if source_available else None
+        if not source_available:
+            kits = []
+            configuration_error = (
+                f"Source symlink target is unavailable: {source_target}"
+                if source_is_symlink
+                else "Project source directory is missing"
+            )
+        else:
+            try:
+                configuration.mkdir(parents=True, exist_ok=True)
+                output.mkdir(parents=True, exist_ok=True)
+                kits = _available_kits(source, build_system)
+                configuration_error = None
+            except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                kits = []
+                configuration_error = f"Could not load project configuration: {exc}"
         try:
             configuration.mkdir(parents=True, exist_ok=True)
             output.mkdir(parents=True, exist_ok=True)
-            kits = _available_kits(source, build_system)
-            configuration_error = None
         except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
-            kits = []
-            configuration_error = f"Could not load project configuration: {exc}"
+            if configuration_error is None:
+                configuration_error = f"Could not initialize project state: {exc}"
         projects.append(
             ProjectStatus(
                 name=project_root.name,
                 configuration_directory=str(configuration),
                 source_directory=str(source),
+                source_target=source_target,
+                source_available=source_available,
                 output_directory=str(output),
                 build_system=build_system,
                 buildable=bool(kits),
@@ -550,17 +558,19 @@ def get_project_snapshot() -> ProjectSnapshot:
 
     return ProjectSnapshot(
         generated_at=datetime.now(timezone.utc),
-        projects_root=str(projects_root),
+        projects_root=str(get_projects_root()),
         projects=projects,
     )
 
 
 def _resolve_project(name: str) -> Path | None:
-    if not name or name in {".", ".."} or Path(name).name != name:
+    try:
+        _validate_project_name(name)
+    except ValueError:
         return None
-    projects_root = get_projects_root()
-    project_root = (projects_root / name).resolve()
-    if project_root.parent != projects_root:
+    crates_root = get_crates_root()
+    project_root = crates_root / name
+    if project_root.parent != crates_root:
         return None
     source = project_root / "src"
     return source if source.is_dir() else None
@@ -1018,7 +1028,7 @@ def get_build_log(build_id: str, offset: int = 0) -> BuildLog | None:
             job = record.job.model_copy(deep=True)
             log_path = record.log_path
     else:
-        root = get_projects_root()
+        root = get_crates_root()
         matches = list(root.glob(f"*/crate/logs/{build_id}.json"))
         if len(matches) != 1:
             return None

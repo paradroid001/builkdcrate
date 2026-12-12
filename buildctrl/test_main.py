@@ -1,6 +1,5 @@
 import json
 import os
-import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -11,7 +10,6 @@ from fastapi.testclient import TestClient
 
 from .main import app
 from .projects import (
-    MOUNT_HELPER,
     _build_records,
     _build_records_lock,
     get_build_log,
@@ -57,8 +55,9 @@ class BuildctrlEndpointsTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("text/html", response.headers["content-type"])
         self.assertIn("Buildcrate tools", response.text)
-        self.assertIn('name="crate_directory"', response.text)
-        self.assertIn('id="pick-crate-directory"', response.text)
+        self.assertIn('name="source_directory"', response.text)
+        self.assertIn('id="source-directory"', response.text)
+        self.assertNotIn('name="crate_directory"', response.text)
         self.assertIn("Compilation", response.text)
         self.assertIn("Runtime Testing", response.text)
         self.assertIn("GCC", response.text)
@@ -99,7 +98,7 @@ class BuildctrlEndpointsTests(TestCase):
     def test_dashboard_links_to_separate_project_page(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "sample" / "src"
+            source = root / ".crates" / "sample" / "src"
             source.mkdir(parents=True)
             (source / "CMakeLists.txt").write_text(
                 "cmake_minimum_required(VERSION 3.25)\n"
@@ -163,7 +162,7 @@ class BuildctrlEndpointsTests(TestCase):
     def test_cmake_project_builds_into_matching_output_directory(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            project_root = root / "sample"
+            project_root = root / ".crates" / "sample"
             project = project_root / "src"
             project.mkdir(parents=True)
             crate = project_root / "crate"
@@ -222,7 +221,7 @@ class BuildctrlEndpointsTests(TestCase):
     def test_build_job_streams_log_until_completion(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            project = root / "example" / "src"
+            project = root / ".crates" / "example" / "src"
             project.mkdir(parents=True)
             (project / "CMakeLists.txt").write_text(
                 "cmake_minimum_required(VERSION 3.25)\n"
@@ -284,7 +283,7 @@ class BuildctrlEndpointsTests(TestCase):
     def test_build_job_can_run_tests_and_return_graphable_summary(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "tested" / "src"
+            source = root / ".crates" / "tested" / "src"
             source.mkdir(parents=True)
             (source / "CMakeLists.txt").write_text(
                 "cmake_minimum_required(VERSION 3.25)\n"
@@ -336,7 +335,7 @@ class BuildctrlEndpointsTests(TestCase):
                 history_response = self.client.get(
                     "/api/projects/tested/history"
                 )
-                history_file = root / "tested" / "crate" / "history.json"
+                history_file = root / ".crates" / "tested" / "crate" / "history.json"
                 stored_history = json.loads(history_file.read_text())
 
         self.assertTrue(job["run_tests"])
@@ -362,7 +361,7 @@ class BuildctrlEndpointsTests(TestCase):
     def test_project_options_follow_available_tools_and_targets(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "options" / "src"
+            source = root / ".crates" / "options" / "src"
             source.mkdir(parents=True)
             (source / "CMakeLists.txt").write_text(
                 "cmake_minimum_required(VERSION 3.25)\n"
@@ -402,7 +401,7 @@ class BuildctrlEndpointsTests(TestCase):
     def test_project_kit_catalog_is_recreated_and_customizable(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / "custom" / "src"
+            source = root / ".crates" / "custom" / "src"
             source.mkdir(parents=True)
             (source / "CMakeLists.txt").write_text(
                 "cmake_minimum_required(VERSION 3.25)\n"
@@ -414,7 +413,9 @@ class BuildctrlEndpointsTests(TestCase):
                 {"BUILDCRATE_PROJECTS_ROOT": str(root)},
             ):
                 first = get_project_snapshot()
-                catalog_path = root / "custom" / "crate" / "conf" / "kits.json"
+                catalog_path = (
+                    root / ".crates" / "custom" / "crate" / "conf" / "kits.json"
+                )
                 catalog = json.loads(catalog_path.read_text())
                 catalog["kits"] = [{
                     "name": "custom-linux",
@@ -428,291 +429,140 @@ class BuildctrlEndpointsTests(TestCase):
         self.assertRegex(first.projects[0].kits[0], r"^linux-gcc-\d")
         self.assertEqual(second.projects[0].kits, ["custom-linux"])
 
-    def test_project_can_be_created_without_source_and_removed(self) -> None:
+    def test_project_creation_uses_symlink_and_local_crate(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            source = root / "source"
+            source.mkdir()
+            marker = source / "keep.txt"
+            marker.write_text("keep")
             with patch.dict(
                 os.environ,
                 {"BUILDCRATE_PROJECTS_ROOT": str(root)},
             ):
                 created = self.client.post(
                     "/api/projects",
-                    json={"name": "new-project"},
+                    json={
+                        "name": "new-project",
+                        "source_directory": str(source),
+                    },
                 )
                 duplicate = self.client.post(
                     "/api/projects",
-                    json={"name": "new-project"},
+                    json={
+                        "name": "new-project",
+                        "source_directory": str(source),
+                    },
                 )
-                project_root = root / "new-project"
+                project_root = root / ".crates" / "new-project"
 
                 self.assertEqual(created.status_code, 201)
                 self.assertEqual(duplicate.status_code, 409)
-                for name in ("src", "crate"):
-                    self.assertTrue((project_root / name).is_dir())
+                self.assertTrue((project_root / "src").is_symlink())
+                self.assertEqual((project_root / "src").readlink(), source.resolve())
+                self.assertTrue((project_root / "crate").is_dir())
                 for name in ("conf", "bin"):
                     self.assertTrue((project_root / "crate" / name).is_dir())
+                self.assertEqual(
+                    created.json()["source_directory"],
+                    str(project_root / "src"),
+                )
+                self.assertEqual(
+                    self.client.get("/api/projects").json()["projects_root"],
+                    str(root.resolve()),
+                )
 
                 removed = self.client.delete("/api/projects/new-project")
                 missing = self.client.delete("/api/projects/new-project")
 
-        self.assertEqual(removed.status_code, 204)
-        self.assertEqual(missing.status_code, 404)
-        self.assertFalse(project_root.exists())
-
-    def test_project_creation_mounts_local_source_and_removal_unmounts_it(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            projects_root = root / "projects"
-            source = root / "source"
-            source.mkdir()
-            completed_mount = type("Result", (), {
-                "returncode": 0,
-                "stdout": "",
-                "stderr": "",
-            })()
-
-            with (
-                patch.dict(
-                    os.environ,
-                    {"BUILDCRATE_PROJECTS_ROOT": str(projects_root)},
-                ),
-                patch(
-                    "buildctrl.projects.subprocess.run",
-                    return_value=completed_mount,
-                ) as run,
-                patch(
-                    "buildctrl.projects.os.path.ismount",
-                    side_effect=lambda path: Path(path).name == "src",
-                ),
-            ):
-                created = self.client.post(
-                    "/api/projects",
-                    json={
-                        "name": "mounted-project",
-                        "source_directory": str(source),
-                    },
-                )
-                removed = self.client.delete("/api/projects/mounted-project")
-
-        self.assertEqual(created.status_code, 201)
-        self.assertEqual(removed.status_code, 204)
-        commands = [call.args[0] for call in run.call_args_list]
-        mount_command = next(command for command in commands if "mount" in command)
-        unmount_command = next(command for command in commands if "umount" in command)
-        self.assertEqual(
-            mount_command,
-            (
-                "sudo",
-                "-n",
-                MOUNT_HELPER,
-                "mount",
-                "mounted-project",
-                "src",
-                str(source.resolve()),
-            ),
-        )
-        self.assertEqual(
-            unmount_command,
-            (
-                "sudo",
-                "-n",
-                MOUNT_HELPER,
-                "umount",
-                "mounted-project",
-                "src",
-            ),
-        )
-
-    def test_project_mounts_existing_crate_and_preserves_it_on_removal(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            projects_root = root / "projects"
-            source = root / "source"
-            crate = root / "crate"
-            source.mkdir()
-            (crate / "conf").mkdir(parents=True)
-            (crate / "bin").mkdir()
-            kits = crate / "conf" / "kits.json"
-            kits.write_text('{"kits": []}')
-            marker = crate / "existing.txt"
-            marker.write_text("keep")
-            commands = []
-
-            def simulate_helper(action, project, *arguments, sudo_password=None):
-                commands.append((action, project, *arguments))
-                target = projects_root / project / arguments[0]
-                if action == "mount":
-                    target.rmdir()
-                    target.symlink_to(arguments[1], target_is_directory=True)
-                else:
-                    target.unlink()
-                    target.mkdir()
-                return subprocess.CompletedProcess([], 0, "", "")
-
-            with (
-                patch.dict(os.environ, {"BUILDCRATE_PROJECTS_ROOT": str(projects_root)}),
-                patch("buildctrl.projects._run_sudo_helper", side_effect=simulate_helper),
-                patch(
-                    "buildctrl.projects.os.path.ismount",
-                    side_effect=lambda path: Path(path).is_symlink(),
-                ),
-            ):
-                created = self.client.post(
-                    "/api/projects",
-                    json={
-                        "name": "mounted",
-                        "source_directory": str(source),
-                        "crate_directory": str(crate),
-                    },
-                )
-                self.assertEqual(created.status_code, 201)
-                self.assertEqual(kits.read_text(), '{"kits": []}')
-                self.assertEqual(marker.read_text(), "keep")
-                removed = self.client.delete("/api/projects/mounted")
-
             self.assertEqual(removed.status_code, 204)
-            self.assertEqual(marker.read_text(), "keep")
-            self.assertTrue(kits.is_file())
-            self.assertFalse((projects_root / "mounted").exists())
-            self.assertEqual(
-                commands,
-                [
-                    ("mount", "mounted", "src", str(source)),
-                    ("mount", "mounted", "crate", str(crate)),
-                    ("umount", "mounted", "crate"),
-                    ("umount", "mounted", "src"),
-                ],
-            )
-
-    def test_crate_mount_failure_unmounts_source_and_removes_project(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            projects_root = root / "projects"
-            source = root / "source"
-            crate = root / "crate"
-            source.mkdir()
-            crate.mkdir()
-            marker = source / "keep.txt"
-            marker.write_text("keep")
-            commands = []
-
-            def simulate_helper(action, project, *arguments, sudo_password=None):
-                commands.append((action, project, *arguments))
-                target = projects_root / project / arguments[0]
-                if action == "mount" and arguments[0] == "crate":
-                    return subprocess.CompletedProcess([], 1, "", "mount failed")
-                if action == "mount":
-                    target.rmdir()
-                    target.symlink_to(arguments[1], target_is_directory=True)
-                else:
-                    target.unlink()
-                    target.mkdir()
-                return subprocess.CompletedProcess([], 0, "", "")
-
-            with (
-                patch.dict(os.environ, {"BUILDCRATE_PROJECTS_ROOT": str(projects_root)}),
-                patch("buildctrl.projects._run_sudo_helper", side_effect=simulate_helper),
-                patch(
-                    "buildctrl.projects.os.path.ismount",
-                    side_effect=lambda path: Path(path).is_symlink(),
-                ),
-            ):
-                response = self.client.post(
-                    "/api/projects",
-                    json={
-                        "name": "failed",
-                        "source_directory": str(source),
-                        "crate_directory": str(crate),
-                    },
-                )
-
-            self.assertEqual(response.status_code, 400)
-            self.assertIn("mount failed", response.json()["detail"])
-            self.assertEqual(commands[-1], ("umount", "failed", "src"))
-            self.assertFalse((projects_root / "failed").exists())
+            self.assertEqual(missing.status_code, 404)
+            self.assertFalse(project_root.exists())
             self.assertEqual(marker.read_text(), "keep")
 
-    def test_project_can_mount_only_crate(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            crate = root / "crate"
-            crate.mkdir()
-            with (
-                patch.dict(os.environ, {"BUILDCRATE_PROJECTS_ROOT": str(root / "projects")}),
-                patch("buildctrl.projects._mount_directory") as mount,
-            ):
-                response = self.client.post(
-                    "/api/projects",
-                    json={"name": "crate-only", "crate_directory": str(crate)},
-                )
-            self.assertEqual(response.status_code, 201)
-            mount.assert_called_once_with(
-                crate, root / "projects" / "crate-only" / "crate", None
-            )
-
-    def test_failed_creation_cleanup_preserves_project_when_unmount_fails(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            source = root / "source"
-            crate = root / "crate"
-            source.mkdir()
-            crate.mkdir()
-
-            def mount(source_path, target, sudo_password):
-                if target.name == "crate":
-                    raise OSError("mount failed")
-
-            with (
-                patch.dict(os.environ, {"BUILDCRATE_PROJECTS_ROOT": str(root / "projects")}),
-                patch("buildctrl.projects._mount_directory", side_effect=mount),
-                patch("buildctrl.projects._unmount_directory", side_effect=OSError("unmount failed")),
-            ):
-                response = self.client.post(
-                    "/api/projects",
-                    json={
-                        "name": "failed",
-                        "source_directory": str(source),
-                        "crate_directory": str(crate),
-                    },
-                )
-            self.assertEqual(response.status_code, 400)
-            self.assertIn("mount failed", response.json()["detail"])
-            self.assertIn("unmount failed", response.json()["detail"])
-            self.assertTrue((root / "projects" / "failed").is_dir())
-
-    def test_failed_crate_unmount_does_not_delete_project(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            project = root / "protected"
-            (project / "src").mkdir(parents=True)
-            (project / "crate").mkdir()
-            marker = project / "crate" / "keep.txt"
-            marker.write_text("keep")
-            failed = subprocess.CompletedProcess([], 1, "", "unmount failed")
-            with (
-                patch.dict(os.environ, {"BUILDCRATE_PROJECTS_ROOT": str(root)}),
-                patch(
-                    "buildctrl.projects.os.path.ismount",
-                    side_effect=lambda path: Path(path).name == "crate",
-                ),
-                patch("buildctrl.projects._run_sudo_helper", return_value=failed),
-            ):
-                response = self.client.delete("/api/projects/protected")
-            self.assertEqual(response.status_code, 400)
-            self.assertIn("unmount failed", response.json()["detail"])
-            self.assertEqual(marker.read_text(), "keep")
-
-    def test_invalid_crate_directory_does_not_create_project(self) -> None:
+    def test_project_creation_requires_existing_source_directory(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with patch.dict(os.environ, {"BUILDCRATE_PROJECTS_ROOT": str(root)}):
-                response = self.client.post(
+                missing_source = self.client.post(
                     "/api/projects",
-                    json={"name": "invalid", "crate_directory": str(root / "missing")},
+                    json={
+                        "name": "invalid",
+                        "source_directory": str(root / "missing"),
+                    },
                 )
-            self.assertEqual(response.status_code, 400)
-            self.assertIn("crate directory does not exist", response.json()["detail"])
-            self.assertFalse((root / "invalid").exists())
+                omitted_source = self.client.post(
+                    "/api/projects",
+                    json={"name": "invalid"},
+                )
+            self.assertEqual(missing_source.status_code, 400)
+            self.assertIn(
+                "source directory does not exist",
+                missing_source.json()["detail"],
+            )
+            self.assertEqual(omitted_source.status_code, 422)
+            self.assertFalse((root / ".crates" / "invalid").exists())
+
+    def test_broken_project_source_can_be_repaired(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original_source = root / "original-source"
+            replacement_source = root / "replacement-source"
+            original_source.mkdir()
+            replacement_source.mkdir()
+            (replacement_source / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.25)\n"
+                "project(repaired LANGUAGES CXX)\n"
+            )
+
+            with patch.dict(
+                os.environ,
+                {"BUILDCRATE_PROJECTS_ROOT": str(root)},
+            ):
+                created = self.client.post(
+                    "/api/projects",
+                    json={
+                        "name": "repair-me",
+                        "source_directory": str(original_source),
+                    },
+                )
+                self.assertEqual(created.status_code, 201)
+                original_source.rename(root / "missing-source")
+
+                broken = self.client.get("/api/projects").json()["projects"][0]
+                dashboard = self.client.get("/dashboard/").text
+                invalid_repair = self.client.patch(
+                    "/api/projects/repair-me/source",
+                    json={"source_directory": str(root / "missing")},
+                )
+                after_invalid_repair = self.client.get(
+                    "/api/projects"
+                ).json()["projects"][0]
+                repaired = self.client.patch(
+                    "/api/projects/repair-me/source",
+                    json={"source_directory": str(replacement_source)},
+                )
+
+            self.assertFalse(broken["source_available"])
+            self.assertEqual(
+                broken["source_target"],
+                str(original_source.resolve()),
+            )
+            self.assertIn("Source link is broken.", dashboard)
+            self.assertIn("repair-project-source", dashboard)
+            self.assertEqual(invalid_repair.status_code, 400)
+            self.assertFalse(after_invalid_repair["source_available"])
+            self.assertEqual(
+                after_invalid_repair["source_target"],
+                broken["source_target"],
+            )
+            self.assertEqual(repaired.status_code, 200)
+            self.assertTrue(repaired.json()["source_available"])
+            self.assertEqual(
+                repaired.json()["source_target"],
+                str(replacement_source.resolve()),
+            )
+            self.assertTrue(repaired.json()["buildable"])
 
     def test_directory_listing_endpoint_returns_child_directories(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -731,59 +581,6 @@ class BuildctrlEndpointsTests(TestCase):
             response.json()["entries"],
             [{"name": "source", "path": str((root / "source").resolve())}],
         )
-
-    def test_sudo_password_is_passed_over_stdin_for_mount_operations(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            projects_root = root / "projects"
-            source = root / "source"
-            source.mkdir()
-            completed = type("Result", (), {
-                "returncode": 0,
-                "stdout": "",
-                "stderr": "",
-            })()
-
-            with (
-                patch.dict(
-                    os.environ,
-                    {"BUILDCRATE_PROJECTS_ROOT": str(projects_root)},
-                ),
-                patch(
-                    "buildctrl.projects.subprocess.run",
-                    return_value=completed,
-                ) as run,
-                patch(
-                    "buildctrl.projects.os.path.ismount",
-                    side_effect=lambda path: Path(path).name == "src",
-                ),
-            ):
-                created = self.client.post(
-                    "/api/projects",
-                    json={
-                        "name": "protected-project",
-                        "source_directory": str(source),
-                        "sudo_password": "correct horse",
-                    },
-                )
-                removed = self.client.request(
-                    "DELETE",
-                    "/api/projects/protected-project",
-                    json={"sudo_password": "correct horse"},
-                )
-
-        self.assertEqual(created.status_code, 201)
-        self.assertEqual(removed.status_code, 204)
-        sudo_calls = [
-            call
-            for call in run.call_args_list
-            if call.args[0] and call.args[0][0] == "sudo"
-        ]
-        self.assertEqual(len(sudo_calls), 2)
-        for call in sudo_calls:
-            self.assertIn("-S", call.args[0])
-            self.assertNotIn("correct horse", call.args[0])
-            self.assertEqual(call.kwargs["input"], "correct horse\n")
 
     def test_output_listing_endpoint_rejects_escape(self) -> None:
         missing = self.client.get(

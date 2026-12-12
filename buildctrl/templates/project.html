@@ -125,9 +125,13 @@
     </header>
     <section class="panel">
       <p>Configuration: <code>{{ project.configuration_directory }}</code></p>
-      <p>Source: <code>{{ project.source_directory }}</code></p>
+      <p>Source: <code>{{ project.source_target or project.source_directory }}</code></p>
       <p>Output: <code>{{ project.output_directory }}</code></p>
+      {% if not project.source_available %}
+      <p class="error"><strong>Source link is broken.</strong> Return to the <a href="/dashboard/">projects page</a> to select a replacement directory.</p>
+      {% else %}
       <p><a class="browse" href="/dashboard/projects/{{ project.name }}/outputs">Browse outputs</a></p>
+      {% endif %}
       {% if project.configuration_error %}
       <p class="error">{{ project.configuration_error }}</p>
       {% endif %}

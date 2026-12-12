@@ -98,12 +98,10 @@ RUN apt-get update \
         make \
         mesa-common-dev \
         mingw-w64 \
-        mount \
         python3 \
         sudo \
         valgrind \
         wget \
-        util-linux \
         xorg-dev \
     && rm -rf \
         /var/cache/apt/archives \
@@ -128,16 +126,8 @@ COPY --from=toolchains /opt/doxygen /opt/doxygen
 COPY --from=toolchains --chown=${BUILD_USER}:${BUILD_USER} /opt/emsdk /opt/emsdk
 COPY --from=toolchains /opt/buildctrl-venv /opt/buildctrl-venv
 COPY --chown=${BUILD_USER}:${BUILD_USER} ./buildctrl/ /buildctrl/
-COPY --chown=root:root ./docker/buildcrate-mount-helper \
-    /usr/local/libexec/buildcrate-mount-helper
 
-RUN chmod 0755 /usr/local/libexec/buildcrate-mount-helper \
-    && printf '%s\n' \
-        'Defaults!/usr/local/libexec/buildcrate-mount-helper !requiretty' \
-        'buildcrate ALL=(root) NOPASSWD: /usr/local/libexec/buildcrate-mount-helper' \
-        > /etc/sudoers.d/buildcrate-mount \
-    && chmod 0440 /etc/sudoers.d/buildcrate-mount \
-    && ln -s /opt/emsdk "/home/${BUILD_USER}/emsdk" \
+RUN ln -s /opt/emsdk "/home/${BUILD_USER}/emsdk" \
     && ln -s /opt/emsdk "/home/${BUILD_USER}/emsdk-${EMSDK_VERSION}" \
     && ln -s /opt/zig "/home/${BUILD_USER}/zig" \
     && ln -s /opt/doxygen "/home/${BUILD_USER}/doxygen" \

@@ -36,7 +36,7 @@
         </select>
       </label>
     </header>
-    <p><code>/projects/{{ project }}/crate/bin/{{ path }}</code></p>
+    <p><code>/projects/.crates/{{ project }}/crate/bin/{{ path }}</code></p>
     <ul>
       {% if path %}
       <li><a href="?path={{ path.rsplit('/', 1)[0] if '/' in path else '' }}">..</a></li>

@@ -11,7 +11,7 @@ from .projects import (
     ProjectBuildOptions,
     ProjectStatus,
     ProjectSnapshot,
-    RemoveProjectRequest,
+    UpdateProjectSourceRequest,
     create_project,
     get_directory_listing,
     get_build_log,
@@ -21,6 +21,7 @@ from .projects import (
     get_project_snapshot,
     remove_project,
     start_project_build,
+    update_project_source,
 )
 from .tooling import ToolSnapshot, get_tool_snapshot
 
@@ -54,16 +55,9 @@ def read_directories(path: str = "/") -> DirectoryListing:
 )
 def add_project(request: CreateProjectRequest) -> ProjectStatus:
     try:
-        sudo_password = (
-            request.sudo_password.get_secret_value()
-            if request.sudo_password is not None
-            else None
-        )
         return create_project(
             name=request.name,
             source_directory=request.source_directory,
-            sudo_password=sudo_password,
-            crate_directory=request.crate_directory,
         )
     except FileExistsError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -74,19 +68,25 @@ def add_project(request: CreateProjectRequest) -> ProjectStatus:
 
 
 @router.delete("/projects/{name}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_project(
-    name: str,
-    request: RemoveProjectRequest | None = None,
-) -> None:
+def delete_project(name: str) -> None:
     try:
-        sudo_password = (
-            request.sudo_password.get_secret_value()
-            if request is not None and request.sudo_password is not None
-            else None
-        )
-        remove_project(name, sudo_password)
+        remove_project(name)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.patch("/projects/{name}/source", response_model=ProjectStatus)
+def change_project_source(
+    name: str,
+    request: UpdateProjectSourceRequest,
+) -> ProjectStatus:
+    try:
+        return update_project_source(name, request.source_directory)
+    except FileNotFoundError as exc:
+        status_code = 404 if str(exc).startswith("Project ") else 400
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

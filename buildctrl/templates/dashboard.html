@@ -75,25 +75,16 @@
     <h2>Projects</h2>
     <div class="system">
       Projects root: <code>{{ projects.projects_root }}</code><br>
-      Each project contains <code>src</code> and <code>crate</code>; project state and build outputs live in <code>crate</code>.
+      Projects are stored under <code>.crates</code>. Each project's <code>src</code> links to its source directory; project state and build outputs live in <code>crate</code>.
       <form id="create-project" class="create-project">
         <label>Name
-          <input name="name" pattern="[A-Za-z0-9_.-]+" required>
+          <input name="name" pattern="[A-Za-z0-9_-][A-Za-z0-9_.-]*" required>
         </label>
-        <label>Local source directory (optional)
+        <label>Source directory
           <span class="source-picker">
-            <input id="source-directory" name="source_directory" placeholder="/path/to/source">
+            <input id="source-directory" name="source_directory" placeholder="/path/to/source" required>
             <button id="pick-directory" type="button">Browse</button>
           </span>
-        </label>
-        <label>Local crate directory (optional)
-          <span class="source-picker">
-            <input id="crate-directory" name="crate_directory" placeholder="/path/to/crate">
-            <button id="pick-crate-directory" type="button">Browse</button>
-          </span>
-        </label>
-        <label id="sudo-password-field" hidden>Sudo password
-          <input id="sudo-password" type="password" autocomplete="current-password">
         </label>
         <button type="submit">Add project</button>
       </form>
@@ -115,7 +106,7 @@
     <section>
       <ul class="tools">
         {% for project in projects.projects %}
-        <li class="project available" data-project="{{ project.name }}">
+        <li class="project {{ 'unavailable' if not project.source_available else 'available' }}" data-project="{{ project.name }}">
           <div class="project-heading">
             <a class="project-link" href="/dashboard/projects/{{ project.name }}">{{ project.name }}</a>
             <button type="button" class="remove-project danger">Remove</button>
@@ -123,14 +114,23 @@
           <div>
             <span class="command">{{ project.build_system or "unknown" }}</span>
           </div>
-          <p>Source: <code>{{ project.source_directory }}</code></p>
+          <p>Source: <code>{{ project.source_target or project.source_directory }}</code></p>
+          {% if not project.source_available %}
+          <p class="danger"><strong>Source link is broken.</strong> The selected directory is unavailable.</p>
+          <div class="source-picker">
+            <input class="repair-source-directory" placeholder="/path/to/source" aria-label="Replacement source directory for {{ project.name }}">
+            <button type="button" class="pick-repair-source">Browse</button>
+            <button type="button" class="repair-project-source">Update source</button>
+          </div>
+          {% else %}
           <p><a class="project-link" href="/dashboard/projects/{{ project.name }}">Open project &rarr;</a></p>
           {% if not project.buildable %}
           <p>No supported build system found.</p>
           {% endif %}
+          {% endif %}
         </li>
         {% else %}
-        <li>No projects yet. Add one above, optionally mounting local source and crate directories.</li>
+        <li>No projects yet. Add one above and select its source directory.</li>
         {% endfor %}
       </ul>
     </section>
@@ -159,10 +159,7 @@
   <script>
     document.querySelector("#refresh").addEventListener("click", () => window.location.reload());
     const projectError = document.querySelector("#project-error");
-    const sudoPassword = document.querySelector("#sudo-password");
-    const sudoPasswordField = document.querySelector("#sudo-password-field");
     const sourceDirectory = document.querySelector("#source-directory");
-    const crateDirectory = document.querySelector("#crate-directory");
     const directoryPicker = document.querySelector("#directory-picker");
     const directoryTitle = document.querySelector("#directory-title");
     const directoryList = document.querySelector("#directory-list");
@@ -173,14 +170,6 @@
     let parentDirectory = null;
     let activeDirectory = sourceDirectory;
     let directoryRequest = 0;
-
-    const updateSudoPasswordVisibility = () => {
-      sudoPasswordField.hidden = !sourceDirectory.value.trim() && !crateDirectory.value.trim();
-      if (sudoPasswordField.hidden) sudoPassword.value = "";
-    };
-    sourceDirectory.addEventListener("input", updateSudoPasswordVisibility);
-    crateDirectory.addEventListener("input", updateSudoPasswordVisibility);
-    updateSudoPasswordVisibility();
 
     const loadDirectory = async (path) => {
       const request = ++directoryRequest;
@@ -229,9 +218,6 @@
     document.querySelector("#pick-directory").addEventListener("click", () => {
       openDirectoryPicker(sourceDirectory, "Choose source directory");
     });
-    document.querySelector("#pick-crate-directory").addEventListener("click", () => {
-      openDirectoryPicker(crateDirectory, "Choose crate directory");
-    });
     directoryUp.addEventListener("click", () => {
       if (parentDirectory) loadDirectory(parentDirectory);
     });
@@ -240,7 +226,6 @@
     });
     document.querySelector("#directory-select").addEventListener("click", () => {
       activeDirectory.value = selectedDirectory;
-      updateSudoPasswordVisibility();
       directoryPicker.close();
       activeDirectory.focus();
     });
@@ -258,17 +243,13 @@
       const form = event.currentTarget;
       const data = new FormData(form);
       const selectedSourceDirectory = data.get("source_directory").trim();
-      const selectedCrateDirectory = data.get("crate_directory").trim();
-      const password = sudoPassword.value;
       try {
         await requestJson("/api/projects", {
           method: "POST",
           headers: {"Content-Type": "application/json"},
           body: JSON.stringify({
             name: data.get("name"),
-            source_directory: selectedSourceDirectory || null,
-            crate_directory: selectedCrateDirectory || null,
-            sudo_password: password || null
+            source_directory: selectedSourceDirectory
           })
         });
         window.location.reload();
@@ -282,13 +263,40 @@
         if (!window.confirm(`Remove project "${name}" and delete its project directory?`)) return;
         try {
           await requestJson(`/api/projects/${encodeURIComponent(name)}`, {
-            method: "DELETE",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({sudo_password: sudoPassword.value || null})
+            method: "DELETE"
           });
           window.location.reload();
         } catch (error) {
           projectError.textContent = `Could not remove project: ${error.message}`;
+        }
+      });
+    });
+    document.querySelectorAll(".pick-repair-source").forEach((button) => {
+      button.addEventListener("click", () => {
+        const input = button.closest("[data-project]").querySelector(".repair-source-directory");
+        openDirectoryPicker(input, "Choose replacement source directory");
+      });
+    });
+    document.querySelectorAll(".repair-project-source").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const project = button.closest("[data-project]");
+        const source = project.querySelector(".repair-source-directory").value.trim();
+        if (!source) {
+          projectError.textContent = "Select a replacement source directory first.";
+          return;
+        }
+        try {
+          await requestJson(
+            `/api/projects/${encodeURIComponent(project.dataset.project)}/source`,
+            {
+              method: "PATCH",
+              headers: {"Content-Type": "application/json"},
+              body: JSON.stringify({source_directory: source})
+            }
+          );
+          window.location.reload();
+        } catch (error) {
+          projectError.textContent = `Could not update source: ${error.message}`;
         }
       });
     });

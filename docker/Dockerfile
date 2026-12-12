@@ -95,13 +95,6 @@ ENV BUILDCTRL_FASTAPI_MODE=dev \
 
 
 # Copy and install dependencies first to leverage Docker layer caching
-COPY --chown=root:root ./docker/buildcrate-mount-helper /usr/local/libexec/buildcrate-mount-helper
-RUN chmod 0755 /usr/local/libexec/buildcrate-mount-helper \
-    && printf '%s\n' \
-       'Defaults!/usr/local/libexec/buildcrate-mount-helper !requiretty' \
-       'buildcrate ALL=(root) NOPASSWD: /usr/local/libexec/buildcrate-mount-helper' \
-       > /etc/sudoers.d/buildcrate-mount \
-    && chmod 0440 /etc/sudoers.d/buildcrate-mount
 COPY --chown=${BUILD_USER}:${BUILD_USER} ./buildctrl/ /buildctrl/
 RUN pip install --no-cache-dir --upgrade -r /buildctrl/requirements.txt
 
